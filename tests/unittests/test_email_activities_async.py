@@ -149,10 +149,36 @@ class TestAsyncContactRequests(unittest.TestCase):
         client.async_client.assert_not_called()
         self.assertEqual(len(api.sync_calls), len(api.calls))
 
-    def test_several_workers_use_only_the_async_client(self):
+    def test_only_first_pages_are_prefetched_with_the_async_client(self):
         api = FakeApi([1, 2, 3], emails_per_contact=230)
         _run(api, workers=4)
-        self.assertEqual(api.sync_calls, [])
+        self.assertEqual(api.sync_calls, [
+            ('emailActivities', 'offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact))
+            for contact in (1, 2, 3) for offset in (100, 200)
+        ])
+
+    def test_prefetch_does_not_buffer_all_pages_before_processing(self):
+        api = FakeApi(range(1, 31), emails_per_contact=230)
+        stream = EmailActivities(_client(api))
+        sync_contact = stream._sync_contact
+        processed = []
+
+        def process_contact(catalog, state, start_date, contact_id, client):
+            calls = api.email_calls()
+            first_pages = [params for params in calls if params.startswith('offset=0&')]
+            self.assertLessEqual(len(first_pages) - len(processed), stream.workers * 2)
+            if not processed:
+                self.assertGreater(len(calls), 0)
+                self.assertTrue(all(params.startswith('offset=0&') for params in calls))
+            processed.append(contact_id)
+            return sync_contact(catalog, state, start_date, contact_id, client)
+
+        with patch.object(stream, '_sync_contact', side_effect=process_contact), \
+                patch('singer.messages.write_record'), patch('singer.write_state'):
+            total = stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
+
+        self.assertEqual(total, 30 * 230)
+        self.assertEqual(processed, [str(contact) for contact in range(1, 31)])
 
     def test_every_contact_is_requested_exactly_once(self):
         api = FakeApi(range(1, 251))
@@ -417,6 +443,27 @@ class TestRateLimiter(unittest.TestCase):
         asyncio.run(main())
         thread.join()
         self._assert_within_limit(starts, window)
+
+    def test_delayed_tasks_do_not_resume_in_an_over_limit_burst(self):
+        window = 0.1
+        limiter = RateLimiter(2, window)
+        starts = []
+
+        async def worker():
+            await limiter.wait_async()
+            starts.append(time.monotonic())
+
+        async def main():
+            tasks = [asyncio.create_task(worker()) for _ in range(6)]
+            await asyncio.sleep(0)
+            # Later-page synchronous requests can block the loop past several reserved slots.
+            time.sleep(window * 3)
+            await asyncio.gather(*tasks)
+
+        asyncio.run(main())
+        self.assertEqual(len(starts), 6)
+        for i in range(len(starts) - 2):
+            self.assertGreaterEqual(starts[i + 2] - starts[i], window - 0.02)
 
     def test_does_not_delay_below_the_limit(self):
         limiter = RateLimiter(5, 1)

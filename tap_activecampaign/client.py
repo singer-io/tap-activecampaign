@@ -43,26 +43,29 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def _reserve(self):
-        """Book the next free start time and return how long to wait for it."""
+        """Reserve a start now if available, or return the delay before retrying."""
         # The lock is only held for this bookkeeping, never while sleeping, so it is safe in an event loop.
         with self._lock:
             now = time.monotonic()
-            start = now
             if len(self._starts) == self._starts.maxlen:
-                start = max(now, self._starts[0] + self._every)
-            self._starts.append(start)
-        return start - now
+                delay = self._starts[0] + self._every - now
+                if delay > 0:
+                    return delay
+            self._starts.append(now)
+        return 0
 
     def wait(self):
         # singer's utils.ratelimit is not thread-safe, and parallel contact requests share the limit.
         delay = self._reserve()
-        if delay > 0:
+        while delay > 0:
             time.sleep(delay)
+            delay = self._reserve()
 
     async def wait_async(self):
         delay = self._reserve()
-        if delay > 0:
+        while delay > 0:
             await asyncio.sleep(delay)
+            delay = self._reserve()
 
 
 # Rate limit: https://developers.activecampaign.com/reference/rate-limits

@@ -2,6 +2,8 @@
 
 ## 1.7.2
   * Request several contacts at the same time for email_activities with asyncio and aiohttp (`email_activities_workers`, default 4; `1` = one at a time with the existing requests client), and share the 5 requests/second limit between both clients. Every contact is still requested on every sync and records are written in the same order [#64](https://github.com/singer-io/tap-activecampaign/pull/64)
+  * Bound async prefetching to the first page of at most twice the worker count of contacts; fetch later pages sequentially instead of buffering entire contact histories.
+  * Recheck the shared rate limit after waiting so delayed async requests cannot resume in an over-limit burst after synchronous page fetching.
 
 ## 1.7.1
   * Revert [#59](https://github.com/singer-io/tap-activecampaign/pull/59): the activities stream no longer re-reads the whole history without the `after` filter when paging returns duplicates [#63](https://github.com/singer-io/tap-activecampaign/pull/63)

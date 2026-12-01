@@ -1170,44 +1170,27 @@ class EmailActivities(ActiveCampaign):
                 return
             last_id = int(contact_ids[-1])
 
-    def _page_params(self, contact_id, offset):
-        # Must match the query string `sync` builds for each page, or the prefetched page is unused.
-        params = {'offset': offset, 'limit': self.page_size, **self.params, self.parent_query_field: contact_id}
+    def _first_page_params(self, contact_id):
+        # Must match the query string `sync` builds for a contact's first page.
+        params = {'offset': 0, 'limit': self.page_size, **self.params, self.parent_query_field: contact_id}
         return '&'.join('%s=%s' % (key, value) for key, value in params.items())
 
-    async def _fetch_contact(self, client, semaphore, contact_id):
-        """
-        Request every page of one contact's email activities, stopping where `sync` stops paging.
-        Returns {querystring: response or exception}; errors are kept, not raised, so they surface
-        when `sync` reaches that page, in contact order.
-        """
-        responses = {}
-        ids_seen = set()
-        offset = 0
-        while True:
-            params = self._page_params(contact_id, offset)
-            try:
-                async with semaphore:
-                    data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
-            except Exception as err:  # pylint: disable=broad-except
-                responses[params] = err
-                return responses
-            responses[params] = data
-            rows = data.get(self.data_key) if isinstance(data, dict) else None
-            # `sync` stops on a short page and rejects a malformed page or one with no new ids.
-            if not isinstance(rows, list) or len(rows) < self.page_size:
-                return responses
-            page_ids = {row.get('id') for row in rows if isinstance(row, dict)}
-            if page_ids <= ids_seen:
-                return responses
-            ids_seen |= page_ids
-            offset += self.page_size
+    async def _fetch_first_page(self, client, semaphore, contact_id):
+        """Store the first response or error for processing in contact order."""
+        params = self._first_page_params(contact_id)
+        try:
+            async with semaphore:
+                data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
+        except Exception as err:  # pylint: disable=broad-except
+            return {params: err}  # re-raised in contact order by _PrefetchedClient
+        return {params: data}
 
     async def _sync_all_contacts_async(self, catalog, state, start_date):
         """
-        Fetch the next `workers * 2` contacts ahead of time as asyncio tasks, at most `workers`
-        requests at once. Processing, writing and error handling happen here in contact order,
-        so the output is the same as requesting one contact at a time.
+        Prefetch only the first page of up to `workers * 2` contacts, with at most `workers`
+        concurrent async requests. Later pages use the existing synchronous client as each
+        contact is processed, so whole contact histories are never buffered ahead of writing.
+        Processing, writing and error handling happen here in contact order.
         """
         total = 0
         async with self.client.async_client(self.workers) as client:
@@ -1226,7 +1209,7 @@ class EmailActivities(ActiveCampaign):
                         pending.append((None, err))
                         return
                     pending.append((contact_id, asyncio.create_task(
-                        self._fetch_contact(client, semaphore, contact_id))))
+                        self._fetch_first_page(client, semaphore, contact_id))))
 
             try:
                 await fill()
@@ -1234,11 +1217,11 @@ class EmailActivities(ActiveCampaign):
                     contact_id, item = pending.popleft()
                     if contact_id is None:
                         raise item
-                    await fill()
                     responses = await item
-                    # Blocks the loop while records are written; requests already sent keep downloading.
+                    # The event loop pauses while this contact is processed, including any later pages.
                     total += self._sync_contact(
                         catalog, state, start_date, contact_id, _PrefetchedClient(self.client, responses))
+                    await fill()
             finally:
                 tasks = [item for contact_id, item in pending if contact_id is not None]
                 for task in tasks:
