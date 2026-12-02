@@ -1276,9 +1276,10 @@ class EmailActivities(ActiveCampaign):
                     if contact_id is None:
                         raise item
                     responses = await item
-                    # The event loop pauses while this contact is processed, including any later pages.
-                    total += self._sync_contact(
-                        catalog, state, start_date, contact_id, _PrefetchedClient(self.client, responses))
+                    # Keep blocking pagination/output off the loop used by in-flight requests.
+                    total += await asyncio.to_thread(
+                        self._sync_contact, catalog, state, start_date, contact_id,
+                        _PrefetchedClient(self.client, responses))
                     await fill()
             finally:
                 tasks = [item for contact_id, item in pending if contact_id is not None]

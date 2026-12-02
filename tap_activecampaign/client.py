@@ -88,7 +88,7 @@ def should_retry_error(exception):
         return True
     elif type(exception) == ConnectionResetError:
         return True
-    elif isinstance(exception, aiohttp.ClientConnectionError):
+    elif isinstance(exception, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)):
         # aiohttp's dropped-connection errors (e.g. ServerDisconnectedError) are not OSErrors.
         return True
     else:
@@ -311,7 +311,8 @@ class AsyncActiveCampaignClient:
         self._session = aiohttp.ClientSession(
             headers=self._headers,
             timeout=self._timeout,
-            connector=aiohttp.TCPConnector(limit_per_host=self._max_connections))
+            connector=aiohttp.TCPConnector(limit_per_host=self._max_connections),
+            trust_env=True)
         return self
 
     async def __aexit__(self, exception_type, exception_value, traceback):
