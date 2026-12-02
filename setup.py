@@ -3,10 +3,11 @@
 from setuptools import setup, find_packages
 
 setup(name='tap-activecampaign',
-      version='1.7.2',
+      version='1.8.0',
       description='Singer.io tap for extracting data from the ActiveCampaign API',
       author='jeff.huth@bytecode.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
+      python_requires='>=3.10',
       py_modules=['tap_activecampaign'],
       install_requires=[
           'aiohttp==3.14.5',

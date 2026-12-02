@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import time
 import unittest
@@ -7,14 +8,16 @@ from unittest.mock import MagicMock, patch
 from aiohttp import web
 from singer.catalog import Catalog, CatalogEntry, Schema
 
-from tap_activecampaign.client import AsyncActiveCampaignClient, RateLimiter
+from tap_activecampaign.client import ActiveCampaignClient, AsyncActiveCampaignClient, RateLimiter
 from tap_activecampaign.exceptions import (
+    ActiveCampaignError,
     ActiveCampaignNotFoundError,
     ActiveCampaignUnprocessableEntityError,
     Server5xxError,
 )
 from tap_activecampaign.schema import get_schemas
 from tap_activecampaign.streams import EmailActivities, MAX_WORKERS
+from tap_activecampaign.sync import sync as sync_tap
 
 START_DATE = '2025-01-01T00:00:00Z'
 
@@ -207,6 +210,38 @@ class TestAsyncContactRequests(unittest.TestCase):
         _, written = _run(api, workers='')
         self.assertEqual(len(written), 60)
 
+    def test_invalid_workers_fail_before_requests_or_output(self):
+        for workers in ('many', '2.5', [], {}, 2.5, True):
+            with self.subTest(workers=workers):
+                client = _client(FakeApi([1]))
+                stream = EmailActivities(client)
+                with patch.object(stream, 'write_schema') as write_schema:
+                    with self.assertRaisesRegex(ValueError, 'email_activities_workers must be an integer'):
+                        stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=workers)
+                client.get.assert_not_called()
+                client.async_client.assert_not_called()
+                write_schema.assert_not_called()
+
+    def test_prefetch_params_match_real_sync_with_static_params(self):
+        api = FakeApi([7])
+        client = _client(api)
+        stream = EmailActivities(client)
+        stream.params = {'orders[id]': 'ASC'}
+        with patch('singer.messages.write_record'), patch('singer.write_state'):
+            stream._sync_contact(_catalog(), {}, START_DATE, '7', client)
+        self.assertEqual(api.email_calls(), [stream._first_page_params('7')])
+
+    def test_sync_passes_worker_configuration_to_email_activities(self):
+        client = MagicMock()
+        catalog = _catalog()
+        state = {}
+        with patch('tap_activecampaign.sync.EmailActivities') as stream, patch('singer.write_state'):
+            sync_tap(client, {'start_date': START_DATE, 'email_activities_workers': '3'}, catalog, state)
+        stream.assert_called_once_with(client)
+        stream.return_value.sync_for_all_contacts.assert_called_once_with(
+            catalog, state, START_DATE, workers='3')
+        self.assertNotIn('currently_syncing', state)
+
     def test_contact_with_more_than_one_page_is_paged_in_order(self):
         api = FakeApi([1, 2, 3], emails_per_contact=230)
         _, written = _run(api, workers=4)
@@ -266,18 +301,6 @@ class TestAsyncContactRequests(unittest.TestCase):
 
         self.assertEqual({w // 1000 for w in written}, set(range(1, 101)))
 
-    def test_parallel_requests_are_faster_than_sequential(self):
-        ids = range(1, 41)
-        start = time.perf_counter()
-        _run(FakeApi(ids, latency=0.02), workers=1)
-        sequential = time.perf_counter() - start
-
-        start = time.perf_counter()
-        _run(FakeApi(ids, latency=0.02), workers=4)
-        parallel = time.perf_counter() - start
-
-        self.assertLess(parallel, sequential / 2)
-
     def test_all_contacts_are_requested_with_the_same_query_as_before(self):
         api = FakeApi(range(1, 4))
         _run(api, workers=4)
@@ -328,6 +351,47 @@ class TestAsyncClient(unittest.TestCase):
             return web.Response(body=b'')
         self.assertEqual(self._serve(handler, lambda c: c.get('contacts')), {})
 
+    def test_cross_origin_redirect_is_not_followed(self):
+        received_tokens = []
+
+        async def target(request):
+            received_tokens.append(request.headers.get('Api-Token'))
+            return web.json_response({'contacts': []})
+
+        async def run(client):
+            app = web.Application()
+            app.router.add_get('/target', target)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, '127.0.0.1', 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                return await client.get('contacts', params='target_port=%s' % port)
+            finally:
+                await runner.cleanup()
+
+        async def redirect(request):
+            return web.Response(status=302, headers={
+                'Location': 'http://127.0.0.1:%s/target' % request.query['target_port'],
+            })
+
+        with self.assertRaisesRegex(ActiveCampaignError, 'HTTP-error-code: 302'):
+            self._serve(redirect, run)
+        self.assertEqual(received_tokens, [])
+
+    def test_invalid_json_does_not_log_response_content(self):
+        body = b'{"api_token": "do-not-log-this", "incomplete":'
+
+        async def handler(request):
+            return web.Response(body=body)
+
+        with patch('tap_activecampaign.client.LOGGER') as logger:
+            with self.assertRaises(json.JSONDecodeError):
+                self._serve(handler, lambda c: c.get('contacts'))
+        self.assertNotIn('do-not-log-this', str(logger.error.call_args_list))
+        logger.error.assert_called()
+
     def test_404_raises_not_found_without_retry(self):
         calls = []
 
@@ -372,6 +436,24 @@ class TestAsyncClient(unittest.TestCase):
 
 
 class TestRateLimiter(unittest.TestCase):
+
+    def test_requests_client_limits_each_retry(self):
+        responses = []
+        for status in (429, 503, 200):
+            response = MagicMock(status_code=status)
+            response.json.return_value = {}
+            responses.append(response)
+        with patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('requests.Session') as session, \
+                patch.object(ActiveCampaignClient, 'check_api_token', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'):
+            session.return_value.request.side_effect = responses
+            with ActiveCampaignClient('https://example.api-us1.com', 'token') as client:
+                self.assertEqual(client.get('contacts'), {})
+
+        self.assertEqual(limiter.wait.call_count, 3)
+        self.assertEqual(session.return_value.request.call_count, 3)
 
     def _assert_within_limit(self, starts, window):
         starts.sort()

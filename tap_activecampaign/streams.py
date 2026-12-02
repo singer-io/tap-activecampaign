@@ -916,12 +916,60 @@ class Webhooks(ActiveCampaign):
 class Activities(ActiveCampaign):
     """
     Get data for activities.
+    Overlapping pages with `after` can omit rows. Retry without the filter
+    before saving a bookmark, without re-emitting ids from the filtered pass.
     """
     stream_name = 'activities'
     replication_keys = ['tstamp']
     path = 'activities'
     data_key = 'activities'
     bookmark_query_field = 'after'
+
+    def sync(self, client, catalog, state, start_date, path, selected_streams=None, parent=None, parent_id=None):
+        self._rows_seen = 0
+        self._ids_seen = set()
+        self._written_ids = set()
+        self._pending_bookmark = None
+        bookmark_query_field = self.bookmark_query_field
+
+        try:
+            total = super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
+            if bookmark_query_field and len(self._ids_seen) < self._rows_seen:
+                LOGGER.warning(
+                    'Stream: %s, %s of %s rows returned with the "%s" filter were duplicates; '
+                    'records may have been skipped. Re-reading without the filter.',
+                    self.stream_name, self._rows_seen - len(self._ids_seen), self._rows_seen,
+                    bookmark_query_field)
+                self.bookmark_query_field = None
+                self._written_ids = self._ids_seen
+                self._rows_seen = 0
+                self._ids_seen = set()
+                total += super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
+
+            if self._pending_bookmark is not None:
+                super().write_bookmark(state, self.stream_name, self._pending_bookmark)
+            return total
+        finally:
+            self.bookmark_query_field = bookmark_query_field
+
+    def process_records(self, catalog, stream_name, records, **kwargs):
+        if self.bookmark_query_field:
+            fresh = []
+            for record in records:
+                self._rows_seen += 1
+                if record.get('id') not in self._ids_seen:
+                    fresh.append(record)
+                self._ids_seen.add(record.get('id'))
+            records = fresh
+        else:
+            records = [record for record in records if record.get('id') not in self._written_ids]
+        return super().process_records(catalog, stream_name, records, **kwargs)
+
+    def write_bookmark(self, state, stream, value):
+        # Both passes must finish before state advances; the re-read omits already emitted ids.
+        if self._pending_bookmark is None or \
+                self.transform_datetime(value) > self.transform_datetime(self._pending_bookmark):
+            self._pending_bookmark = value
 
 class AutomationBlocks(ActiveCampaign):
     """
@@ -1112,7 +1160,15 @@ class EmailActivities(ActiveCampaign):
         """
         # Config values may arrive as empty strings, which mean "not set".
         if workers not in (None, ''):
-            self.workers = max(1, min(int(workers), MAX_WORKERS))
+            try:
+                if isinstance(workers, bool) or not isinstance(workers, (int, str)):
+                    raise ValueError
+                worker_count = int(workers)
+            except ValueError as err:
+                message = 'email_activities_workers must be an integer (default 4, maximum 10; use 1 for sequential requests)'
+                LOGGER.critical(message)
+                raise ValueError(message) from err
+            self.workers = max(1, min(worker_count, MAX_WORKERS))
         self.write_schema(catalog, self.stream_name)
         if self.workers <= 1:
             return sum(self._sync_contact(catalog, state, start_date, contact_id, self.client)
@@ -1151,24 +1207,26 @@ class EmailActivities(ActiveCampaign):
 
     def _contact_ids(self):
         last_id = 0
-        while True:
+        has_more = True
+        while has_more:
             data = self.client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
             contact_ids = self._ids_from_contacts_page(data, last_id)
             yield from contact_ids
-            if len(contact_ids) < CONTACTS_PAGE_SIZE:
-                return
-            last_id = int(contact_ids[-1])
+            has_more = len(contact_ids) == CONTACTS_PAGE_SIZE
+            if has_more:
+                last_id = int(contact_ids[-1])
 
     async def _contact_ids_async(self, client):
         last_id = 0
-        while True:
+        has_more = True
+        while has_more:
             data = await client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
             contact_ids = self._ids_from_contacts_page(data, last_id)
             for contact_id in contact_ids:
                 yield contact_id
-            if len(contact_ids) < CONTACTS_PAGE_SIZE:
-                return
-            last_id = int(contact_ids[-1])
+            has_more = len(contact_ids) == CONTACTS_PAGE_SIZE
+            if has_more:
+                last_id = int(contact_ids[-1])
 
     def _first_page_params(self, contact_id):
         # Must match the query string `sync` builds for a contact's first page.

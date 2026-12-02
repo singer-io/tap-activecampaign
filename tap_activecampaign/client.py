@@ -334,7 +334,7 @@ class AsyncActiveCampaignClient:
         """GET `path` with `params` (a querystring, as built by the streams) and return the JSON body."""
         await REQUEST_LIMITER.wait_async()
         with metrics.http_request_timer(endpoint) as timer:
-            async with self._session.get(self._url(path, params, api_version)) as response:
+            async with self._session.get(self._url(path, params, api_version), allow_redirects=False) as response:
                 timer.tags[metrics.Tag.http_status_code] = response.status
                 body = await response.read()
 
@@ -350,8 +350,6 @@ class AsyncActiveCampaignClient:
             return {}
         try:
             return json.loads(body)
-        except Exception as err:
-            # Log invalid JSON (e.g. unterminated string errors)
-            LOGGER.error('{}'.format(err))
-            LOGGER.error('response content: {}'.format(body))
+        except ValueError as err:
+            LOGGER.error('Invalid JSON response (status %s, %s bytes): %s', response.status, len(body), err)
             raise

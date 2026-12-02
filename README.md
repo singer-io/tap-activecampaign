@@ -218,12 +218,16 @@ This tap:
 - Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). First pages are prefetched with up to `email_activities_workers` concurrent async requests, buffering at most twice that many first pages. Later pages are fetched sequentially with the existing requests client; records are written in contact order
 - Transformations: camelCase to snake_case, remove links node
 
+## Activities pagination
+
+Activities starts with the `after` bookmark filter. Because unstable offset paging can return overlapping pages and omit records, duplicate IDs trigger one unfiltered history re-read. Records are still filtered against the original bookmark locally, and IDs already returned by the filtered pass are not emitted again. The highest bookmark from both passes is saved only after the re-read succeeds; a failure leaves the prior bookmark unchanged. The fallback can require reading the complete history, but consistent filtered pages do not incur that extra work.
+
 ## Authentication
 
 
 ## Quick Start
 
-1. Install
+1. Install (Python 3.10 or later)
 
     Clone this repository, and then install using setup.py. We recommend using a virtualenv:
 
@@ -257,7 +261,7 @@ This tap:
       }
     ```
     
-    Optional: `email_activities_workers` (default `4`, maximum `10`) sets the concurrent first-page prefetch requests for `email_activities`; `1` requests one contact at a time without async prefetching. Only first pages are buffered ahead of processing, not entire contact histories. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
+    Optional: `email_activities_workers` (default `4`, maximum `10`) is an integer setting for concurrent first-page prefetch requests for `email_activities`; `1` requests one contact at a time without async prefetching. Concurrency is enabled by default starting with 1.8.0. Only first pages are buffered ahead of processing, not entire contact histories. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
 
     Optionally, also create a `state.json` file. `currently_syncing` is an optional attribute used for identifying the last object to be synced in case the job is interrupted mid-stream. The next run would begin where the last job left off.
 

@@ -1,15 +1,20 @@
 # Changelog
 
-## 1.7.2
-  * Request several contacts at the same time for email_activities with asyncio and aiohttp (`email_activities_workers`, default 4; `1` = one at a time with the existing requests client), and share the 5 requests/second limit between both clients. Every contact is still requested on every sync and records are written in the same order [#64](https://github.com/singer-io/tap-activecampaign/pull/64)
+## 1.8.0
+  * Add default-on concurrent first-page requests for email_activities with asyncio and aiohttp (`email_activities_workers`, default 4; set `1` to opt out and use the existing sequential requests client), and share the 5 requests/second limit between both clients. Every contact is still requested on every sync and records are written in the same order [#65](https://github.com/singer-io/tap-activecampaign/pull/65)
+  * Require Python 3.10 or later, matching aiohttp's minimum and the async iterator APIs used by the tap.
   * Bound async prefetching to the first page of at most twice the worker count of contacts; fetch later pages sequentially instead of buffering entire contact histories.
   * Recheck the shared rate limit after waiting so delayed async requests cannot resume in an over-limit burst after synchronous page fetching.
+  * Reject redirects in the async client so the Api-Token header is not forwarded to a different origin, and omit response content from invalid-JSON logs.
+  * Report invalid email_activities_workers values with an explicit configuration error.
+  * Restore the activities paging safeguard from [#59](https://github.com/singer-io/tap-activecampaign/pull/59), superseding the revert in [#63](https://github.com/singer-io/tap-activecampaign/pull/63): overlapping filtered pages trigger an unfiltered re-read, records are deduplicated across passes, and the bookmark is committed only after both passes succeed. Restore unit regressions and include activities in live bookmark and interrupted-sync tests.
 
 ## 1.7.1
   * Revert [#59](https://github.com/singer-io/tap-activecampaign/pull/59): the activities stream no longer re-reads the whole history without the `after` filter when paging returns duplicates [#63](https://github.com/singer-io/tap-activecampaign/pull/63)
 
 ## 1.7.0
   * Sync email_activities per contact using `filters[subscriberid]`, requesting every contact on each sync, so that all email history is returned [#58](https://github.com/singer-io/tap-activecampaign/pull/58)
+  * Re-read the activities stream without the `after` filter when offset paging returns duplicate rows, which means records were skipped [#59](https://github.com/singer-io/tap-activecampaign/pull/59)
 
 ## 1.6.0
   * Mark email_activities as FULL_TABLE stream [#57](https://github.com/singer-io/tap-activecampaign/pull/57)
