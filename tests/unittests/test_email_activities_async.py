@@ -1,0 +1,725 @@
+import asyncio
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import aiohttp
+import requests
+from aiohttp import web
+from singer.catalog import Catalog, CatalogEntry, Schema
+
+from tap_activecampaign.client import ActiveCampaignClient, AsyncActiveCampaignClient, RateLimiter
+from tap_activecampaign.exceptions import (
+    ActiveCampaignError,
+    ActiveCampaignNotFoundError,
+    ActiveCampaignUnprocessableEntityError,
+    Server5xxError,
+)
+from tap_activecampaign.schema import get_schemas
+from tap_activecampaign.streams import EmailActivities, MAX_WORKERS
+from tap_activecampaign.sync import sync as sync_tap
+
+START_DATE = '2025-01-01T00:00:00Z'
+
+
+def _catalog():
+    schemas, field_metadata = get_schemas()
+    mdata = field_metadata['email_activities']
+    for entry in mdata:
+        entry['metadata']['selected'] = True
+    return Catalog([CatalogEntry(
+        stream='email_activities', tap_stream_id='email_activities', key_properties=['id'],
+        schema=Schema.from_dict(schemas['email_activities']), metadata=mdata)])
+
+
+class FakeApi:
+    """Contacts by keyset, emails per contact, optional latency and failures; served sync or async."""
+
+    def __init__(self, contact_ids, emails_per_contact=2, latency=0.0, not_found=(), fail=None,
+                 repeat_pages=(), contacts_fail_after=None):
+        self.contact_ids = list(contact_ids)
+        self.emails_per_contact = emails_per_contact
+        self.latency = latency
+        self.not_found = set(not_found)
+        self.fail = fail or {}
+        self.repeat_pages = set(repeat_pages)  # contacts whose every page repeats the first one
+        self.contacts_fail_after = contacts_fail_after
+        self.calls = []
+        self.sync_calls = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self._lock = threading.Lock()
+
+    def _respond(self, path, params):
+        if path == 'contacts':
+            last = int(params.split('id_greater=')[1])
+            if self.contacts_fail_after is not None and last >= self.contacts_fail_after:
+                return {'unexpected': True}
+            page = [c for c in self.contact_ids if c > last][:100]
+            return {'contacts': [{'id': str(c)} for c in page], 'meta': {'total': str(len(self.contact_ids))}}
+        contact = int(params.split('filters[subscriberid]=')[1])
+        if contact in self.fail:
+            raise self.fail[contact]
+        if contact in self.not_found:
+            raise ActiveCampaignNotFoundError('404')
+        offset = int(params.split('offset=')[1].split('&')[0])
+        if contact in self.repeat_pages:
+            offset = 0
+        rows = [{'id': str(contact * 1000 + i), 'subscriberid': str(contact),
+                 'tstamp': '2026-06-15T05:11:33-05:00'} for i in range(self.emails_per_contact)]
+        return {'emailActivities': rows[offset:offset + 100], 'meta': {'total': str(len(rows))}}
+
+    def _enter(self, path, params):
+        with self._lock:
+            self.calls.append((path, params))
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+
+    def _exit(self):
+        with self._lock:
+            self.in_flight -= 1
+
+    def get(self, path, params=None, endpoint=None, **kwargs):
+        self._enter(path, params)
+        self.sync_calls.append((path, params))
+        try:
+            time.sleep(self.latency)
+            return self._respond(path, params)
+        finally:
+            self._exit()
+
+    async def get_async(self, path, params=None, endpoint=None, **kwargs):
+        self._enter(path, params)
+        try:
+            await asyncio.sleep(self.latency)
+            return self._respond(path, params)
+        finally:
+            self._exit()
+
+    def email_calls(self):
+        return [p for path, p in self.calls if path == 'emailActivities']
+
+
+class FakeAsyncClient:
+
+    def __init__(self, api):
+        self.api = api
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+    async def get(self, path, params=None, endpoint=None, **kwargs):
+        return await self.api.get_async(path, params=params, endpoint=endpoint)
+
+
+def _client(api):
+    client = MagicMock()
+    client.base_url = 'https://example.api-us1.com/api/3/'
+    client.get.side_effect = api.get
+    client.async_client.side_effect = lambda max_connections: FakeAsyncClient(api)
+    return client
+
+
+def _run(api, workers=None):
+    stream = EmailActivities(_client(api))
+    written = []
+    with patch('singer.messages.write_record', side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
+            patch('singer.write_state'):
+        total = stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=workers)
+    return total, written
+
+
+class TestAsyncContactRequests(unittest.TestCase):
+
+    def test_invalid_contact_ids_fail_before_any_activity_request(self):
+        invalid_ids = ('1&filters[x]=y', ' 1', '-1', '1.5', '١', '', None, True, 0)
+        for workers in (1, 4):
+            for invalid_id in invalid_ids:
+                for position in (0, 1):
+                    with self.subTest(workers=workers, invalid_id=invalid_id, position=position):
+                        contacts = [{'id': '1'}, {'id': '2'}]
+                        contacts[position]['id'] = invalid_id
+                        api = FakeApi([])
+                        with patch.object(api, '_respond', return_value={'contacts': contacts}):
+                            with self.assertRaisesRegex(RuntimeError, 'Invalid contact ID'):
+                                _run(api, workers=workers)
+                        self.assertEqual(api.email_calls(), [])
+
+    def test_valid_contact_ids_accept_integer_and_digit_string(self):
+        self.assertEqual(
+            EmailActivities._ids_from_contacts_page({'contacts': [{'id': 1}, {'id': '2'}]}, 0),
+            [1, '2'])
+
+    def test_same_records_in_same_order_as_one_worker(self):
+        ids = range(1, 251)
+        total_1, written_1 = _run(FakeApi(ids), workers=1)
+        total_4, written_4 = _run(FakeApi(ids), workers=4)
+
+        self.assertEqual(written_4, written_1)
+        self.assertEqual(total_4, total_1)
+        self.assertEqual(total_4, 500)
+
+    def test_one_worker_uses_only_the_requests_client(self):
+        api = FakeApi(range(1, 21))
+        client = _client(api)
+        with patch('singer.messages.write_record'), patch('singer.write_state'):
+            EmailActivities(client).sync_for_all_contacts(_catalog(), {}, START_DATE, workers=1)
+        client.async_client.assert_not_called()
+        self.assertEqual(len(api.sync_calls), len(api.calls))
+
+    def test_only_first_pages_are_prefetched_with_the_async_client(self):
+        api = FakeApi([1, 2, 3], emails_per_contact=230)
+        _run(api, workers=4)
+        self.assertEqual(api.sync_calls, [
+            ('emailActivities', 'offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact))
+            for contact in (1, 2, 3) for offset in (100, 200)
+        ])
+
+    def test_prefetch_does_not_buffer_all_pages_before_processing(self):
+        api = FakeApi(range(1, 31), emails_per_contact=230)
+        stream = EmailActivities(_client(api))
+        sync_contact = stream._sync_contact
+        processed = []
+
+        def process_contact(catalog, state, start_date, contact_id, client):
+            calls = api.email_calls()
+            first_pages = [params for params in calls if params.startswith('offset=0&')]
+            self.assertLessEqual(len(first_pages) - len(processed), stream.workers * 2)
+            if not processed:
+                self.assertGreater(len(calls), 0)
+                self.assertTrue(all(params.startswith('offset=0&') for params in calls))
+            processed.append(contact_id)
+            return sync_contact(catalog, state, start_date, contact_id, client)
+
+        with patch.object(stream, '_sync_contact', side_effect=process_contact), \
+                patch('singer.messages.write_record'), patch('singer.write_state'):
+            total = stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
+
+        self.assertEqual(total, 30 * 230)
+        self.assertEqual(processed, [str(contact) for contact in range(1, 31)])
+
+    def test_every_contact_is_requested_exactly_once(self):
+        api = FakeApi(range(1, 251))
+        _run(api, workers=4)
+
+        calls = api.email_calls()
+        self.assertEqual(len(calls), 250)
+        self.assertEqual(len(set(calls)), 250)
+
+    def test_requests_overlap_only_up_to_the_worker_count(self):
+        api = FakeApi(range(1, 61), latency=0.02)
+        _run(api, workers=4)
+        self.assertGreater(api.max_in_flight, 1)
+        self.assertLessEqual(api.max_in_flight, 4)
+
+        api = FakeApi(range(1, 21), latency=0.01)
+        _run(api, workers=1)
+        self.assertEqual(api.max_in_flight, 1)
+
+    def test_workers_are_capped_and_empty_string_means_default(self):
+        api = FakeApi(range(1, 31), latency=0.01)
+        _run(api, workers=500)
+        self.assertLessEqual(api.max_in_flight, MAX_WORKERS)
+
+        api = FakeApi(range(1, 31), latency=0.01)
+        _, written = _run(api, workers='')
+        self.assertEqual(len(written), 60)
+
+    def test_invalid_workers_fail_before_requests_or_output(self):
+        for workers in ('many', '2.5', [], {}, 2.5, True):
+            with self.subTest(workers=workers):
+                client = _client(FakeApi([1]))
+                stream = EmailActivities(client)
+                with patch.object(stream, 'write_schema') as write_schema:
+                    with self.assertRaisesRegex(ValueError, 'email_activities_workers must be an integer'):
+                        stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=workers)
+                client.get.assert_not_called()
+                client.async_client.assert_not_called()
+                write_schema.assert_not_called()
+
+    def test_prefetch_params_match_real_sync_with_static_params(self):
+        api = FakeApi([7])
+        client = _client(api)
+        stream = EmailActivities(client)
+        stream.params = {'orders[id]': 'ASC'}
+        with patch('singer.messages.write_record'), patch('singer.write_state'):
+            stream._sync_contact(_catalog(), {}, START_DATE, '7', client)
+        self.assertEqual(api.email_calls(), [stream._first_page_params('7')])
+
+    def test_sync_passes_worker_configuration_to_email_activities(self):
+        client = MagicMock()
+        catalog = _catalog()
+        state = {}
+        with patch('tap_activecampaign.sync.EmailActivities') as stream, patch('singer.write_state'):
+            sync_tap(client, {'start_date': START_DATE, 'email_activities_workers': '3'}, catalog, state)
+        stream.assert_called_once_with(client)
+        stream.return_value.sync_for_all_contacts.assert_called_once_with(
+            catalog, state, START_DATE, workers='3')
+        self.assertNotIn('currently_syncing', state)
+
+    def test_contact_with_more_than_one_page_is_paged_in_order(self):
+        api = FakeApi([1, 2, 3], emails_per_contact=230)
+        _, written = _run(api, workers=4)
+
+        self.assertEqual(len(written), 690)
+        self.assertEqual(len(set(written)), 690)
+        self.assertEqual(written, sorted(written))
+        self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=2' in p]), 3)
+
+    def test_exactly_full_last_page_requests_one_empty_page(self):
+        api = FakeApi([1, 2], emails_per_contact=200)
+        _, written = _run(api, workers=4)
+        self.assertEqual(len(written), 400)
+        self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=1' in p]), 3)
+
+    def test_repeated_page_stops_prefetching_and_raises_in_order(self):
+        api = FakeApi(range(1, 6), emails_per_contact=150, repeat_pages={3})
+        written = []
+        stream = EmailActivities(_client(api))
+        with patch('singer.messages.write_record', side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
+                patch('singer.write_state'):
+            with self.assertRaisesRegex(RuntimeError, 'no new records'):
+                stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
+
+        self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=3' in p]), 2)
+        self.assertEqual({w // 1000 for w in written}, {1, 2, 3})
+
+    def test_deleted_contact_is_skipped_and_others_still_written(self):
+        api = FakeApi(range(1, 21), not_found={5})
+        _, written = _run(api, workers=4)
+
+        self.assertEqual(len(written), 38)
+        self.assertFalse(any(w // 1000 == 5 for w in written))
+
+    def test_error_is_raised_at_that_contact_after_earlier_contacts_were_written(self):
+        api = FakeApi(range(1, 21), fail={7: RuntimeError('boom')})
+        written = []
+        client = _client(api)
+        stream = EmailActivities(client)
+
+        with patch('singer.messages.write_record', side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
+                patch('singer.write_state'):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
+
+        self.assertEqual({w // 1000 for w in written}, {1, 2, 3, 4, 5, 6})
+        self.assertIs(stream.client, client)
+
+    def test_malformed_contacts_page_is_raised_after_earlier_contacts_were_written(self):
+        api = FakeApi(range(1, 151), contacts_fail_after=1)
+        written = []
+        stream = EmailActivities(_client(api))
+        with patch('singer.messages.write_record', side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
+                patch('singer.write_state'):
+            with self.assertRaisesRegex(RuntimeError, 'Malformed contacts response'):
+                stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
+
+        self.assertEqual({w // 1000 for w in written}, set(range(1, 101)))
+
+    def test_all_contacts_are_requested_with_the_same_query_as_before(self):
+        api = FakeApi(range(1, 4))
+        _run(api, workers=4)
+        self.assertEqual(
+            sorted(api.email_calls()),
+            ['offset=0&limit=100&filters[subscriberid]=%d' % i for i in (1, 2, 3)])
+
+
+class TestAsyncClient(unittest.TestCase):
+    """AsyncActiveCampaignClient against a local aiohttp server."""
+
+    def _serve(self, handler, coro_factory):
+        async def main():
+            app = web.Application()
+            app.router.add_get('/api/3/{path}', handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, '127.0.0.1', 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                client = AsyncActiveCampaignClient('http://127.0.0.1:%d' % port, 'token', 'agent', 30, 4)
+                async with client:
+                    return await coro_factory(client)
+            finally:
+                await runner.cleanup()
+        return asyncio.run(main())
+
+    def test_sends_headers_and_unencoded_brackets(self):
+        seen = {}
+
+        async def handler(request):
+            seen['headers'] = request.headers
+            seen['query'] = request.raw_path.split('?', 1)[1]
+            return web.json_response({'emailActivities': []})
+
+        result = self._serve(handler, lambda c: c.get(
+            'emailActivities', params='offset=0&limit=100&filters[subscriberid]=7', endpoint='email_activities'))
+
+        self.assertEqual(result, {'emailActivities': []})
+        self.assertEqual(seen['query'], 'offset=0&limit=100&filters[subscriberid]=7')
+        self.assertEqual(seen['headers']['Api-Token'], 'token')
+        self.assertEqual(seen['headers']['User-Agent'], 'agent')
+        self.assertEqual(seen['headers']['Accept'], 'application/json')
+
+    def test_empty_body_is_an_empty_dict(self):
+        async def handler(request):
+            return web.Response(body=b'')
+        self.assertEqual(self._serve(handler, lambda c: c.get('contacts')), {})
+
+    def test_cross_origin_redirect_is_not_followed(self):
+        received_tokens = []
+
+        async def target(request):
+            received_tokens.append(request.headers.get('Api-Token'))
+            return web.json_response({'contacts': []})
+
+        async def run(client):
+            app = web.Application()
+            app.router.add_get('/target', target)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, '127.0.0.1', 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                return await client.get('contacts', params='target_port=%s' % port)
+            finally:
+                await runner.cleanup()
+
+        async def redirect(request):
+            return web.Response(status=302, headers={
+                'Location': 'http://127.0.0.1:%s/target' % request.query['target_port'],
+            })
+
+        with self.assertRaisesRegex(ActiveCampaignError, 'HTTP-error-code: 302'):
+            self._serve(redirect, run)
+        self.assertEqual(received_tokens, [])
+
+    def test_invalid_json_does_not_log_response_content(self):
+        body = b'{"api_token": "do-not-log-this", "incomplete":'
+
+        async def handler(request):
+            return web.Response(body=body)
+
+        with patch('tap_activecampaign.client.LOGGER') as logger:
+            with self.assertRaises(json.JSONDecodeError):
+                self._serve(handler, lambda c: c.get('contacts'))
+        self.assertNotIn('do-not-log-this', str(logger.error.call_args_list))
+        logger.error.assert_called()
+
+    def test_404_raises_not_found_without_retry(self):
+        calls = []
+
+        async def handler(request):
+            calls.append(1)
+            return web.json_response({'message': 'No Result found'}, status=404)
+
+        with self.assertRaises(ActiveCampaignNotFoundError):
+            self._serve(handler, lambda c: c.get('contacts'))
+        self.assertEqual(len(calls), 1)
+
+    def test_422_message_lists_error_titles(self):
+        async def handler(request):
+            return web.json_response({'errors': [{'title': 'a'}, {'title': 'b'}]}, status=422)
+
+        with self.assertRaisesRegex(ActiveCampaignUnprocessableEntityError, 'HTTP-error-code: 422, Error: a b'):
+            self._serve(handler, lambda c: c.get('contacts'))
+
+    @patch('backoff._async.asyncio.sleep')
+    def test_429_and_5xx_are_retried(self, _sleep):
+        statuses = [429, 503]
+
+        async def handler(request):
+            if statuses:
+                return web.json_response({}, status=statuses.pop(0))
+            return web.json_response({'ok': 1})
+
+        self.assertEqual(self._serve(handler, lambda c: c.get('contacts')), {'ok': 1})
+        self.assertEqual(statuses, [])
+
+    @patch('backoff._async.asyncio.sleep')
+    def test_gives_up_after_five_tries(self, _sleep):
+        calls = []
+
+        async def handler(request):
+            calls.append(1)
+            return web.json_response({}, status=502)
+
+        with self.assertRaises(Server5xxError):
+            self._serve(handler, lambda c: c.get('contacts'))
+        self.assertEqual(len(calls), 5)
+
+
+class TestCustomCABundles(unittest.TestCase):
+    """Exercise both real clients against a locally generated, untrusted TLS certificate."""
+
+    @classmethod
+    def setUpClass(cls):
+        openssl = shutil.which('openssl')
+        git = shutil.which('git')
+        if not openssl and git:
+            candidate = Path(git).resolve().parent.parent / 'usr' / 'bin' / 'openssl.exe'
+            if candidate.is_file():
+                openssl = str(candidate)
+        if not openssl:
+            raise unittest.SkipTest('OpenSSL is required to generate a temporary TLS certificate')
+
+        cls.tempdir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tempdir.cleanup)
+        cert = Path(cls.tempdir.name) / 'cert.pem'
+        key = Path(cls.tempdir.name) / 'key.pem'
+        subprocess.run(
+            [openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+             '-keyout', str(key), '-out', str(cert), '-days', '1',
+             '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        cls.cert = str(cert)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *args):
+                pass
+
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.thread.join, 5)
+        cls.addClassCleanup(cls.server.shutdown)
+        cls.port = cls.server.server_port
+
+    def _both_clients(self, env, host='127.0.0.1'):
+        url = 'https://{}:{}'.format(host, self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with ActiveCampaignClient(url, 'token') as client:
+                sync_result = client.get('contacts')
+            async_result = asyncio.run(async_request())
+        return sync_result, async_result
+
+    def test_requests_bundle_and_curl_fallback(self):
+        for env in (
+                {'REQUESTS_CA_BUNDLE': self.cert},
+                {'CURL_CA_BUNDLE': self.cert},
+                {'REQUESTS_CA_BUNDLE': '', 'CURL_CA_BUNDLE': self.cert},
+                {'REQUESTS_CA_BUNDLE': self.cert, 'CURL_CA_BUNDLE': 'missing.pem'}):
+            with self.subTest(env=env):
+                self.assertEqual(self._both_clients(env), ({'ok': True}, {'ok': True}))
+
+    def test_custom_ca_does_not_disable_hostname_verification(self):
+        url = 'https://localhost:{}'.format(self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': self.cert}, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'), patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with self.assertRaises(requests.exceptions.SSLError):
+                with ActiveCampaignClient(url, 'token') as client:
+                    client.get('contacts')
+            with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                asyncio.run(async_request())
+
+    def test_untrusted_certificate_is_rejected_by_both_clients(self):
+        url = 'https://127.0.0.1:{}'.format(self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'), patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with self.assertRaises(requests.exceptions.SSLError):
+                with ActiveCampaignClient(url, 'token') as client:
+                    client.get('contacts')
+            with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                asyncio.run(async_request())
+
+    def test_invalid_requests_bundle_does_not_fall_back_to_curl(self):
+        url = 'https://127.0.0.1:{}'.format(self.port)
+        env = {'REQUESTS_CA_BUNDLE': str(Path(self.tempdir.name) / 'missing.pem'),
+               'CURL_CA_BUNDLE': self.cert}
+
+        async def open_client():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2):
+                pass
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True):
+            with self.assertRaises(OSError):
+                with ActiveCampaignClient(url, 'token'):
+                    pass
+            with self.assertRaises(OSError):
+                asyncio.run(open_client())
+
+    def test_directory_bundle_uses_capath(self):
+        with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': self.tempdir.name}, clear=True), \
+                patch('tap_activecampaign.client.ssl.create_default_context', wraps=ssl.create_default_context) as create:
+            async def open_client():
+                async with AsyncActiveCampaignClient('https://example.com', 'token', None, 5, 2):
+                    pass
+            asyncio.run(open_client())
+        create.assert_called_once_with(capath=self.tempdir.name)
+
+
+class TestRateLimiter(unittest.TestCase):
+
+    def test_requests_client_limits_each_retry(self):
+        responses = []
+        for status in (429, 503, 200):
+            response = MagicMock(status_code=status)
+            response.json.return_value = {}
+            responses.append(response)
+        with patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('requests.Session') as session, \
+                patch.object(ActiveCampaignClient, 'check_api_token', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'):
+            session.return_value.request.side_effect = responses
+            with ActiveCampaignClient('https://example.api-us1.com', 'token') as client:
+                self.assertEqual(client.get('contacts'), {})
+
+        self.assertEqual(limiter.wait.call_count, 3)
+        self.assertEqual(session.return_value.request.call_count, 3)
+
+    def _assert_within_limit(self, starts, window):
+        starts.sort()
+        self.assertEqual(len(starts), 20)
+        # Any 6 consecutive starts must span about the window. The tolerance covers sleep and timer
+        # granularity (about 15 ms on Windows); an unlimited limiter would measure close to 0.
+        for i in range(len(starts) - 5):
+            self.assertGreaterEqual(starts[i + 5] - starts[i], window - 0.06)
+
+    def test_never_exceeds_the_limit_across_threads(self):
+        window = 0.5
+        limiter = RateLimiter(5, window)
+        starts = []
+        lock = threading.Lock()
+
+        def worker():
+            for _ in range(5):
+                limiter.wait()
+                with lock:
+                    starts.append(time.monotonic())
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self._assert_within_limit(starts, window)
+
+    def test_never_exceeds_the_limit_across_tasks(self):
+        window = 0.5
+        limiter = RateLimiter(5, window)
+        starts = []
+
+        async def worker():
+            for _ in range(5):
+                await limiter.wait_async()
+                starts.append(time.monotonic())
+
+        async def main():
+            await asyncio.gather(*(worker() for _ in range(4)))
+
+        asyncio.run(main())
+        self._assert_within_limit(starts, window)
+
+    def test_threads_and_tasks_share_the_limit(self):
+        window = 0.5
+        limiter = RateLimiter(5, window)
+        starts = []
+        lock = threading.Lock()
+
+        def thread_worker():
+            for _ in range(10):
+                limiter.wait()
+                with lock:
+                    starts.append(time.monotonic())
+
+        async def task_worker():
+            for _ in range(5):
+                await limiter.wait_async()
+                with lock:
+                    starts.append(time.monotonic())
+
+        thread = threading.Thread(target=thread_worker)
+        thread.start()
+
+        async def main():
+            await asyncio.gather(task_worker(), task_worker())
+
+        asyncio.run(main())
+        thread.join()
+        self._assert_within_limit(starts, window)
+
+    def test_delayed_tasks_do_not_resume_in_an_over_limit_burst(self):
+        window = 0.1
+        limiter = RateLimiter(2, window)
+        starts = []
+
+        async def worker():
+            await limiter.wait_async()
+            starts.append(time.monotonic())
+
+        async def main():
+            tasks = [asyncio.create_task(worker()) for _ in range(6)]
+            await asyncio.sleep(0)
+            # Later-page synchronous requests can block the loop past several reserved slots.
+            time.sleep(window * 3)
+            await asyncio.gather(*tasks)
+
+        asyncio.run(main())
+        self.assertEqual(len(starts), 6)
+        for i in range(len(starts) - 2):
+            self.assertGreaterEqual(starts[i + 2] - starts[i], window - 0.02)
+
+    def test_does_not_delay_below_the_limit(self):
+        limiter = RateLimiter(5, 1)
+        start = time.monotonic()
+        for _ in range(5):
+            limiter.wait()
+        self.assertLess(time.monotonic() - start, 0.1)
+
+
+if __name__ == '__main__':
+    unittest.main()

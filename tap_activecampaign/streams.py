@@ -1,3 +1,5 @@
+import asyncio
+from collections import deque
 import singer
 from singer import metrics, metadata, Transformer, utils
 from singer.utils import strptime_to_utc
@@ -10,6 +12,12 @@ from tap_activecampaign.exceptions import (
 )
 
 LOGGER = singer.get_logger()
+
+# One-at-a-time contact requests average ~1.7/s against the 5/s API limit, which the clients enforce together.
+DEFAULT_WORKERS = 4
+# Upper bound on concurrent email_activities requests (and on the aiohttp connection pool).
+MAX_WORKERS = 10
+CONTACTS_PAGE_SIZE = 100
 # streams: API URL endpoints to be called
 # properties:
 #   <root node>: Plural stream name for the endpoint
@@ -908,10 +916,8 @@ class Webhooks(ActiveCampaign):
 class Activities(ActiveCampaign):
     """
     Get data for activities.
-    Offset paging with the `after` filter can return duplicate rows and skip others (the API sorts
-    by tstamp without a tie-breaker). Duplicates in a response therefore mean records were missed,
-    and the stream is re-read without `after`, which pages consistently. Records already written by
-    the filtered pass are not written again.
+    Overlapping pages with `after` can omit rows. Retry without the filter
+    before saving a bookmark, without re-emitting ids from the filtered pass.
     """
     stream_name = 'activities'
     replication_keys = ['tstamp']
@@ -924,28 +930,30 @@ class Activities(ActiveCampaign):
         self._ids_seen = set()
         self._written_ids = set()
         self._pending_bookmark = None
+        bookmark_query_field = self.bookmark_query_field
 
-        total = super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
+        try:
+            total = super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
+            if bookmark_query_field and len(self._ids_seen) < self._rows_seen:
+                LOGGER.warning(
+                    'Stream: %s, %s of %s rows returned with the "%s" filter were duplicates; '
+                    'records may have been skipped. Re-reading without the filter.',
+                    self.stream_name, self._rows_seen - len(self._ids_seen), self._rows_seen,
+                    bookmark_query_field)
+                self.bookmark_query_field = None
+                self._written_ids = self._ids_seen
+                self._rows_seen = 0
+                self._ids_seen = set()
+                total += super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
 
-        if self.bookmark_query_field and len(self._ids_seen) < self._rows_seen:
-            LOGGER.warning(
-                'Stream: %s, %s of %s rows returned with the "%s" filter were duplicates, so records were '
-                'skipped. Re-reading without the filter.',
-                self.stream_name, self._rows_seen - len(self._ids_seen), self._rows_seen,
-                self.bookmark_query_field)
-            self.bookmark_query_field = None
-            self._written_ids = self._ids_seen
-            self._rows_seen = 0
-            self._ids_seen = set()
-            total += super().sync(client, catalog, state, start_date, path, selected_streams, parent, parent_id)
-
-        if self._pending_bookmark is not None:
-            super().write_bookmark(state, self.stream_name, self._pending_bookmark)
-        return total
+            if self._pending_bookmark is not None:
+                super().write_bookmark(state, self.stream_name, self._pending_bookmark)
+            return total
+        finally:
+            self.bookmark_query_field = bookmark_query_field
 
     def process_records(self, catalog, stream_name, records, **kwargs):
         if self.bookmark_query_field:
-            # Count every row for the duplicate check, but write each id only once.
             fresh = []
             for record in records:
                 self._rows_seen += 1
@@ -958,8 +966,7 @@ class Activities(ActiveCampaign):
         return super().process_records(catalog, stream_name, records, **kwargs)
 
     def write_bookmark(self, state, stream, value):
-        # Held back until the response is known to be complete, so a skipped record never sits behind a saved bookmark.
-        # The re-read skips records the filtered pass wrote, so keep the higher of the two passes.
+        # Both passes must finish before state advances; the re-read omits already emitted ids.
         if self._pending_bookmark is None or \
                 self.transform_datetime(value) > self.transform_datetime(self._pending_bookmark):
             self._pending_bookmark = value
@@ -1109,6 +1116,26 @@ class EcommerceOrderActivities(ActiveCampaign):
     data_key = 'ecomOrderActivities'
     created_timestamp= 'created_date',
 
+class _PrefetchedClient:
+    """Serves responses fetched ahead of time (re-raising a stored error); any other request goes to the real client."""
+
+    def __init__(self, client, responses):
+        self._client = client
+        self._responses = responses
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def get(self, path, **kwargs):
+        params = kwargs.get('params')
+        if params not in self._responses:
+            return self._client.get(path=path, **kwargs)
+        result = self._responses.pop(params)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
 class EmailActivities(ActiveCampaign):
     """
     Get data for email_activities.
@@ -1122,40 +1149,156 @@ class EmailActivities(ActiveCampaign):
     data_key = 'emailActivities'
     parent = 'contacts'
     parent_query_field = 'filters[subscriberid]'
+    workers = DEFAULT_WORKERS
+    page_size = 100  # the `limit` that `sync` requests
 
-    def sync_for_all_contacts(self, catalog, state, start_date):
+    def sync_for_all_contacts(self, catalog, state, start_date, workers=None):
         """
         Request email activities for every contact, not only those changed since the last sync,
-        because new emails do not change the contact's udate.
+        because new emails do not change the contact's udate. Up to `workers` requests run at the
+        same time on an asyncio event loop (1 = one contact at a time, with the requests client).
         """
+        # Config values may arrive as empty strings, which mean "not set".
+        if workers not in (None, ''):
+            try:
+                if isinstance(workers, bool) or not isinstance(workers, (int, str)):
+                    raise ValueError
+                worker_count = int(workers)
+            except ValueError as err:
+                message = 'email_activities_workers must be an integer (default 4, maximum 10; use 1 for sequential requests)'
+                LOGGER.critical(message)
+                raise ValueError(message) from err
+            self.workers = max(1, min(worker_count, MAX_WORKERS))
         self.write_schema(catalog, self.stream_name)
-        total = 0
+        if self.workers <= 1:
+            return sum(self._sync_contact(catalog, state, start_date, contact_id, self.client)
+                       for contact_id in self._contact_ids())
+        return asyncio.run(self._sync_all_contacts_async(catalog, state, start_date))
+
+    def _sync_contact(self, catalog, state, start_date, contact_id, client):
+        real_client = self.client
+        self.client = client  # `sync` requests pages through self.client
+        try:
+            return self.sync(
+                client=client,
+                catalog=catalog,
+                state=state,
+                start_date=start_date,
+                path=self.path,
+                selected_streams=[self.stream_name],
+                parent=self.parent,
+                parent_id=contact_id)
+        finally:
+            self.client = real_client
+
+    @staticmethod
+    def _contacts_params(last_id):
+        # Keyset paging, so contacts deleted between pages cannot shift later ones out of range.
+        return 'limit={}&orders[id]=ASC&id_greater={}'.format(CONTACTS_PAGE_SIZE, last_id)
+
+    @staticmethod
+    def _ids_from_contacts_page(data, last_id):
+        contacts = data.get('contacts') if isinstance(data, dict) else None
+        if not isinstance(contacts, list):
+            raise RuntimeError('Malformed contacts response after id {}: {}'.format(last_id, data))
+        contact_ids = []
+        for index, contact in enumerate(contacts):
+            contact_id = contact.get('id') if isinstance(contact, dict) else None
+            valid_string = isinstance(contact_id, str) and contact_id.isascii() and contact_id.isdecimal()
+            valid_integer = isinstance(contact_id, int) and not isinstance(contact_id, bool)
+            try:
+                valid_id = (valid_string or valid_integer) and int(contact_id) > 0
+            except ValueError:
+                valid_id = False
+            if not valid_id:
+                raise RuntimeError('Invalid contact ID at index {} in contacts page after id {}'.format(index, last_id))
+            contact_ids.append(contact_id)
+        if contact_ids and int(contact_ids[-1]) <= last_id:
+            raise RuntimeError('Contacts pagination made no progress after id {}'.format(last_id))
+        return contact_ids
+
+    def _contact_ids(self):
         last_id = 0
-        limit = 100
-        while True:
-            # Keyset paging, so contacts deleted between pages cannot shift later ones out of range.
-            data = self.client.get(
-                path='contacts',
-                params='limit={}&orders[id]=ASC&id_greater={}'.format(limit, last_id),
-                endpoint='contacts')
-            contacts = data.get('contacts') if isinstance(data, dict) else None
-            if not isinstance(contacts, list):
-                raise RuntimeError('Malformed contacts response after id {}: {}'.format(last_id, data))
-            if contacts and int(contacts[-1]['id']) <= last_id:
-                raise RuntimeError('Contacts pagination made no progress after id {}'.format(last_id))
-            for contact in contacts:
-                total += self.sync(
-                    client=self.client,
-                    catalog=catalog,
-                    state=state,
-                    start_date=start_date,
-                    path=self.path,
-                    selected_streams=[self.stream_name],
-                    parent=self.parent,
-                    parent_id=contact['id'])
-            if len(contacts) < limit:
-                break
-            last_id = int(contacts[-1]['id'])
+        has_more = True
+        while has_more:
+            data = self.client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
+            contact_ids = self._ids_from_contacts_page(data, last_id)
+            yield from contact_ids
+            has_more = len(contact_ids) == CONTACTS_PAGE_SIZE
+            if has_more:
+                last_id = int(contact_ids[-1])
+
+    async def _contact_ids_async(self, client):
+        last_id = 0
+        has_more = True
+        while has_more:
+            data = await client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
+            contact_ids = self._ids_from_contacts_page(data, last_id)
+            for contact_id in contact_ids:
+                yield contact_id
+            has_more = len(contact_ids) == CONTACTS_PAGE_SIZE
+            if has_more:
+                last_id = int(contact_ids[-1])
+
+    def _first_page_params(self, contact_id):
+        # Must match the query string `sync` builds for a contact's first page.
+        params = {'offset': 0, 'limit': self.page_size, **self.params, self.parent_query_field: contact_id}
+        return '&'.join('%s=%s' % (key, value) for key, value in params.items())
+
+    async def _fetch_first_page(self, client, semaphore, contact_id):
+        """Store the first response or error for processing in contact order."""
+        params = self._first_page_params(contact_id)
+        try:
+            async with semaphore:
+                data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
+        except Exception as err:  # pylint: disable=broad-except
+            return {params: err}  # re-raised in contact order by _PrefetchedClient
+        return {params: data}
+
+    async def _sync_all_contacts_async(self, catalog, state, start_date):
+        """
+        Prefetch only the first page of up to `workers * 2` contacts, with at most `workers`
+        concurrent async requests. Later pages use the existing synchronous client as each
+        contact is processed, so whole contact histories are never buffered ahead of writing.
+        Processing, writing and error handling happen here in contact order.
+        """
+        total = 0
+        async with self.client.async_client(self.workers) as client:
+            semaphore = asyncio.Semaphore(self.workers)
+            contact_ids = self._contact_ids_async(client)
+            pending = deque()  # (contact_id, task), or (None, error) for a failed contacts page
+
+            async def fill():
+                while len(pending) < self.workers * 2:
+                    try:
+                        contact_id = await anext(contact_ids)
+                    except StopAsyncIteration:
+                        return
+                    except Exception as err:  # pylint: disable=broad-except
+                        # Raised once the contacts before it are written, as the sequential sync does.
+                        pending.append((None, err))
+                        return
+                    pending.append((contact_id, asyncio.create_task(
+                        self._fetch_first_page(client, semaphore, contact_id))))
+
+            try:
+                await fill()
+                while pending:
+                    contact_id, item = pending.popleft()
+                    if contact_id is None:
+                        raise item
+                    responses = await item
+                    # Keep blocking pagination/output off the loop used by in-flight requests.
+                    total += await asyncio.to_thread(
+                        self._sync_contact, catalog, state, start_date, contact_id,
+                        _PrefetchedClient(self.client, responses))
+                    await fill()
+            finally:
+                tasks = [item for contact_id, item in pending if contact_id is not None]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await contact_ids.aclose()
         return total
 
 class Goals(ActiveCampaign):
