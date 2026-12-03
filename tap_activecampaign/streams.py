@@ -1201,9 +1201,21 @@ class EmailActivities(ActiveCampaign):
         contacts = data.get('contacts') if isinstance(data, dict) else None
         if not isinstance(contacts, list):
             raise RuntimeError('Malformed contacts response after id {}: {}'.format(last_id, data))
-        if contacts and int(contacts[-1]['id']) <= last_id:
+        contact_ids = []
+        for index, contact in enumerate(contacts):
+            contact_id = contact.get('id') if isinstance(contact, dict) else None
+            valid_string = isinstance(contact_id, str) and contact_id.isascii() and contact_id.isdecimal()
+            valid_integer = isinstance(contact_id, int) and not isinstance(contact_id, bool)
+            try:
+                valid_id = (valid_string or valid_integer) and int(contact_id) > 0
+            except ValueError:
+                valid_id = False
+            if not valid_id:
+                raise RuntimeError('Invalid contact ID at index {} in contacts page after id {}'.format(index, last_id))
+            contact_ids.append(contact_id)
+        if contact_ids and int(contact_ids[-1]) <= last_id:
             raise RuntimeError('Contacts pagination made no progress after id {}'.format(last_id))
-        return [contact['id'] for contact in contacts]
+        return contact_ids
 
     def _contact_ids(self):
         last_id = 0

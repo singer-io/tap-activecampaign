@@ -14,7 +14,8 @@ setup(name='tap-activecampaign',
           'backoff==2.2.1',
           'pyhumps==3.8.0',
           'requests==2.34.2',
-          'singer-python==6.8.0'
+          'singer-python==6.8.0',
+          'yarl==1.25.1'
       ],
       entry_points='''
           [console_scripts]

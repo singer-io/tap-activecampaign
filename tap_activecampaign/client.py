@@ -2,6 +2,8 @@ import asyncio
 import json
 import backoff
 import ipaddress
+import os
+import ssl
 import threading
 import time
 from collections import deque
@@ -308,10 +310,17 @@ class AsyncActiveCampaignClient:
         self._session = None
 
     async def __aenter__(self):
+        ca_bundle = os.environ.get('REQUESTS_CA_BUNDLE') or os.environ.get('CURL_CA_BUNDLE')
+        connector_options = {'limit_per_host': self._max_connections}
+        if ca_bundle:
+            if os.path.isdir(ca_bundle):
+                connector_options['ssl'] = ssl.create_default_context(capath=ca_bundle)
+            else:
+                connector_options['ssl'] = ssl.create_default_context(cafile=ca_bundle)
         self._session = aiohttp.ClientSession(
             headers=self._headers,
             timeout=self._timeout,
-            connector=aiohttp.TCPConnector(limit_per_host=self._max_connections),
+            connector=aiohttp.TCPConnector(**connector_options),
             trust_env=True)
         return self
 

@@ -1,10 +1,19 @@
 import asyncio
 import json
+import os
+import shutil
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import aiohttp
+import requests
 from aiohttp import web
 from singer.catalog import Catalog, CatalogEntry, Schema
 
@@ -134,6 +143,25 @@ def _run(api, workers=None):
 
 
 class TestAsyncContactRequests(unittest.TestCase):
+
+    def test_invalid_contact_ids_fail_before_any_activity_request(self):
+        invalid_ids = ('1&filters[x]=y', ' 1', '-1', '1.5', '١', '', None, True, 0)
+        for workers in (1, 4):
+            for invalid_id in invalid_ids:
+                for position in (0, 1):
+                    with self.subTest(workers=workers, invalid_id=invalid_id, position=position):
+                        contacts = [{'id': '1'}, {'id': '2'}]
+                        contacts[position]['id'] = invalid_id
+                        api = FakeApi([])
+                        with patch.object(api, '_respond', return_value={'contacts': contacts}):
+                            with self.assertRaisesRegex(RuntimeError, 'Invalid contact ID'):
+                                _run(api, workers=workers)
+                        self.assertEqual(api.email_calls(), [])
+
+    def test_valid_contact_ids_accept_integer_and_digit_string(self):
+        self.assertEqual(
+            EmailActivities._ids_from_contacts_page({'contacts': [{'id': 1}, {'id': '2'}]}, 0),
+            [1, '2'])
 
     def test_same_records_in_same_order_as_one_worker(self):
         ids = range(1, 251)
@@ -433,6 +461,143 @@ class TestAsyncClient(unittest.TestCase):
         with self.assertRaises(Server5xxError):
             self._serve(handler, lambda c: c.get('contacts'))
         self.assertEqual(len(calls), 5)
+
+
+class TestCustomCABundles(unittest.TestCase):
+    """Exercise both real clients against a locally generated, untrusted TLS certificate."""
+
+    @classmethod
+    def setUpClass(cls):
+        openssl = shutil.which('openssl')
+        git = shutil.which('git')
+        if not openssl and git:
+            candidate = Path(git).resolve().parent.parent / 'usr' / 'bin' / 'openssl.exe'
+            if candidate.is_file():
+                openssl = str(candidate)
+        if not openssl:
+            raise unittest.SkipTest('OpenSSL is required to generate a temporary TLS certificate')
+
+        cls.tempdir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tempdir.cleanup)
+        cert = Path(cls.tempdir.name) / 'cert.pem'
+        key = Path(cls.tempdir.name) / 'key.pem'
+        subprocess.run(
+            [openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+             '-keyout', str(key), '-out', str(cert), '-days', '1',
+             '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        cls.cert = str(cert)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *args):
+                pass
+
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.thread.join, 5)
+        cls.addClassCleanup(cls.server.shutdown)
+        cls.port = cls.server.server_port
+
+    def _both_clients(self, env, host='127.0.0.1'):
+        url = 'https://{}:{}'.format(host, self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with ActiveCampaignClient(url, 'token') as client:
+                sync_result = client.get('contacts')
+            async_result = asyncio.run(async_request())
+        return sync_result, async_result
+
+    def test_requests_bundle_and_curl_fallback(self):
+        for env in (
+                {'REQUESTS_CA_BUNDLE': self.cert},
+                {'CURL_CA_BUNDLE': self.cert},
+                {'REQUESTS_CA_BUNDLE': '', 'CURL_CA_BUNDLE': self.cert},
+                {'REQUESTS_CA_BUNDLE': self.cert, 'CURL_CA_BUNDLE': 'missing.pem'}):
+            with self.subTest(env=env):
+                self.assertEqual(self._both_clients(env), ({'ok': True}, {'ok': True}))
+
+    def test_custom_ca_does_not_disable_hostname_verification(self):
+        url = 'https://localhost:{}'.format(self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': self.cert}, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'), patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with self.assertRaises(requests.exceptions.SSLError):
+                with ActiveCampaignClient(url, 'token') as client:
+                    client.get('contacts')
+            with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                asyncio.run(async_request())
+
+    def test_untrusted_certificate_is_rejected_by_both_clients(self):
+        url = 'https://127.0.0.1:{}'.format(self.port)
+
+        async def async_request():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2) as client:
+                return await client.get('contacts')
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True), \
+                patch('tap_activecampaign.client.REQUEST_LIMITER') as limiter, \
+                patch('backoff._sync.time.sleep'), patch('backoff._async.asyncio.sleep'):
+            limiter.wait_async = unittest.mock.AsyncMock()
+            with self.assertRaises(requests.exceptions.SSLError):
+                with ActiveCampaignClient(url, 'token') as client:
+                    client.get('contacts')
+            with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                asyncio.run(async_request())
+
+    def test_invalid_requests_bundle_does_not_fall_back_to_curl(self):
+        url = 'https://127.0.0.1:{}'.format(self.port)
+        env = {'REQUESTS_CA_BUNDLE': str(Path(self.tempdir.name) / 'missing.pem'),
+               'CURL_CA_BUNDLE': self.cert}
+
+        async def open_client():
+            async with AsyncActiveCampaignClient(url, 'token', None, 5, 2):
+                pass
+
+        with patch.dict(os.environ, env, clear=True), \
+                patch('tap_activecampaign.client.is_api_url_valid', return_value=True):
+            with self.assertRaises(OSError):
+                with ActiveCampaignClient(url, 'token'):
+                    pass
+            with self.assertRaises(OSError):
+                asyncio.run(open_client())
+
+    def test_directory_bundle_uses_capath(self):
+        with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': self.tempdir.name}, clear=True), \
+                patch('tap_activecampaign.client.ssl.create_default_context', wraps=ssl.create_default_context) as create:
+            async def open_client():
+                async with AsyncActiveCampaignClient('https://example.com', 'token', None, 5, 2):
+                    pass
+            asyncio.run(open_client())
+        create.assert_called_once_with(capath=self.tempdir.name)
 
 
 class TestRateLimiter(unittest.TestCase):
