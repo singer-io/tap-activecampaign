@@ -78,7 +78,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 400, Error: A validation exception has occurred."
 
         with self.assertRaises(client.ActiveCampaignBadRequestError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -94,7 +94,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 401, Error: Invalid authorization credentials."
 
         with self.assertRaises(client.ActiveCampaignUnauthorizedError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -111,7 +111,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 403, Error: The request could not be authenticated or the authenticated user is not authorized to access the requested resource."
 
         with self.assertRaises(client.ActiveCampaignForbiddenError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -128,7 +128,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 404, Error: The requested resource does not exist."
 
         with self.assertRaises(client.ActiveCampaignNotFoundError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -145,7 +145,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 422, Error: The connection service was not provided. The connection externalid was not provided."
 
         with self.assertRaises(client.ActiveCampaignUnprocessableEntityError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -163,7 +163,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 429, Error: The user has sent too many requests in a given amount of time ('rate limiting') - contact support or account manager for more details."
 
         with self.assertRaises(client.ActiveCampaignRateLimitError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -181,7 +181,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         expected_error_message = "HTTP-error-code: 500, Error: The server encountered an unexpected condition which prevented" \
             " it from fulfilling the request."
         with self.assertRaises(client.ActiveCampaignInternalServerError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verifying the message formed for the custom exception
         self.assertEqual(str(e.exception), expected_error_message)
@@ -196,7 +196,7 @@ class TestActiveCampaignErrorhandlingForRequestMethod(unittest.TestCase):
         """
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
-        response = _client.request("base_url")
+        response = _client.request("GET", "base_url")
 
         # Verifying the empty response
         self.assertEqual({}, response)
@@ -435,7 +435,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(client.ActiveCampaignRateLimitError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -449,7 +449,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(client.ActiveCampaignInternalServerError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -463,7 +463,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(client.Server5xxError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -477,7 +477,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(client.Server5xxError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -491,7 +491,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(client.ActiveCampaignUnauthorizedError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called just 1 time
         self.assertEqual(mocked_request.call_count, 1)
@@ -505,7 +505,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(requests.exceptions.ConnectionError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -519,7 +519,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(Exception) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)
@@ -533,7 +533,7 @@ class TestActiveCampaignErrorhandlingBackoff(unittest.TestCase):
         _client = client.ActiveCampaignClient('https://www.activecampaign.com', 'dummy_token')
 
         with self.assertRaises(ConnectionResetError) as e:
-            _client.request("base_url")
+            _client.request("GET", "base_url")
 
         # Verify that requests.Session.request called 5 times
         self.assertEqual(mocked_request.call_count, 5)

@@ -43,6 +43,10 @@ class ActiveCampaignInternalServerError(Server5xxError):
 class ActiveCampaignDiscoveryForbiddenError(Exception):
     pass
 
+class ActiveCampaignUnsafeUrlError(ActiveCampaignError):
+    """A request URL or redirect that leaves the ActiveCampaign API host."""
+    pass
+
 
 # Errors Reference: https://developers.activecampaign.com/reference#errors
 STATUS_CODE_EXCEPTION_MAPPING = {

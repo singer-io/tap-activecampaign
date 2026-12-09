@@ -17,6 +17,7 @@ from tap_activecampaign.exceptions import (
     ActiveCampaignUnprocessableEntityError,
     ActiveCampaignRateLimitError,
     ActiveCampaignInternalServerError,
+    ActiveCampaignUnsafeUrlError,
     STATUS_CODE_EXCEPTION_MAPPING,
 )
 
@@ -25,6 +26,11 @@ LOGGER = singer.get_logger()
 REQUEST_TIMEOUT = 300
 
 DEFAULT_API_VERSION = '3'
+
+# api_url must be an ActiveCampaign account host, e.g. https://<account>.api-us1.com
+ALLOWED_API_DOMAINS = ('api-us1.com', 'activehosted.com', 'activecampaign.com')
+INVALID_API_URL_MESSAGE = ('Error: api_url is not valid. Use the API URL from Settings > Developer '
+                           'in ActiveCampaign, e.g. https://<your-account>.api-us1.com')
 
 def should_retry_error(exception):
     """
@@ -66,6 +72,12 @@ def get_exception_for_status_code(status_code):
 #   ]
 # }
 def raise_for_error(response):
+    # Redirects are never followed, and the body of a redirect is not trusted.
+    if 300 <= response.status_code < 400:
+        raise ActiveCampaignUnsafeUrlError(
+            'HTTP-error-code: {}, Error: Refusing to follow a redirect. Check that api_url is the '
+            'API URL from Settings > Developer in ActiveCampaign.'.format(response.status_code)) from None
+
     # If the response contains an `errors` object with multiple errors, prepare an error message containing the title of all errors in the `errors` object.
     # Otherwise prepare a custom default message and raise the exception.
 
@@ -91,28 +103,41 @@ def raise_for_error(response):
 
     raise exc(message) from None
 
-def is_api_url_valid(api_url):
-    parsed_url = urlparse(api_url)
+def is_allowed_api_host(hostname):
+    return bool(hostname) and any(hostname.endswith('.' + domain) for domain in ALLOWED_API_DOMAINS)
 
-    if parsed_url.scheme != "https":
+def is_global_address(address):
+    # Drop any IPv6 zone index, e.g. fe80::1%eth0
+    ip = ipaddress.ip_address(address.split('%')[0])
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+def is_api_url_valid(api_url):
+    if not isinstance(api_url, str):
         return False
 
     try:
-        # Ensure the hostname is not an IP address
-        ip = ipaddress.ip_address(parsed_url.hostname)
-        # Reject if the IP address is private
-        if ip.is_private:
-            return False
+        parsed_url = urlparse(api_url)
+        port = parsed_url.port
     except ValueError:
-        # If the hostname is not an IP address, resolve it to check if it points to a private IP
-        try:
-            resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed_url.hostname))
-            if resolved_ip.is_private:
-                return False
-        except ValueError:
-            return False
+        return False
 
-    return True
+    if parsed_url.scheme != "https" or port not in (None, 443):
+        return False
+
+    if parsed_url.username is not None or parsed_url.password is not None:
+        return False
+
+    if not is_allowed_api_host(parsed_url.hostname):
+        return False
+
+    # Every address the host resolves to must be public.
+    addresses = {info[4][0] for info in socket.getaddrinfo(parsed_url.hostname, 443, proto=socket.IPPROTO_TCP)}
+    try:
+        return bool(addresses) and all(is_global_address(address) for address in addresses)
+    except ValueError:
+        return False
 
 
 class ActiveCampaignClient(object):
@@ -129,7 +154,8 @@ class ActiveCampaignClient(object):
         self.base_url = '{}/api/{}/'.format(self.__api_url, DEFAULT_API_VERSION)
 
         if not is_api_url_valid(api_url):
-            raise Exception('Error: api_url is not valid')
+            raise Exception(INVALID_API_URL_MESSAGE)
+        self.__api_host = urlparse(api_url).hostname
 
         # if request_timeout is other than 0, "0" or "" then use request_timeout
         if request_timeout and float(request_timeout):
@@ -150,6 +176,19 @@ class ActiveCampaignClient(object):
     def __exit__(self, exception_type, exception_value, traceback):
         self.__session.close()
 
+    def validate_request_url(self, url):
+        # Every request must go to the validated api_url host over HTTPS.
+        try:
+            parsed_url = urlparse(url) if isinstance(url, str) else None
+            port = parsed_url.port if parsed_url else None
+        except ValueError:
+            parsed_url = None
+        if parsed_url is None or parsed_url.scheme != 'https' or \
+                parsed_url.hostname != self.__api_host or port not in (None, 443) or \
+                parsed_url.username is not None or parsed_url.password is not None:
+            raise ActiveCampaignUnsafeUrlError(
+                'Refusing to request a URL outside of the ActiveCampaign API host.')
+
     def check_api_token(self):
         if self.__api_token is None:
             raise Exception('Error: Missing api_token.')
@@ -159,11 +198,13 @@ class ActiveCampaignClient(object):
         headers['Api-Token'] = self.__api_token
         headers['Accept'] = 'application/json'
         url = self.base_url + 'users/me'
+        self.validate_request_url(url)
         response = self.__session.get(
             # Simple endpoint that returns 1 record w/ default organization URN
             url=url,
             headers=headers,
-            timeout=self.request_timeout)
+            timeout=self.request_timeout,
+            allow_redirects=False)
         if response.status_code != 200:
             raise_for_error(response)
         else:
@@ -186,6 +227,7 @@ class ActiveCampaignClient(object):
 
         if not url and path:
             url = '{}/api/{}/{}'.format(self.__api_url, api_version, path)
+        self.validate_request_url(url)
 
         if 'endpoint' in kwargs:
             endpoint = kwargs['endpoint']
@@ -203,6 +245,8 @@ class ActiveCampaignClient(object):
 
         if method == 'POST':
             kwargs['headers']['Content-Type'] = 'application/json'
+
+        kwargs['allow_redirects'] = False
 
         with metrics.http_request_timer(endpoint) as timer:
             response = self.__session.request(method, url, stream=True, timeout=self.request_timeout, **kwargs)

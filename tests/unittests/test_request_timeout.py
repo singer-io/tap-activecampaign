@@ -16,7 +16,7 @@ class TestBackoffError(unittest.TestCase):
         mock_request.side_effect = Timeout
         client = ActiveCampaignClient("https://www.activecampaign.com", "dummy_api_token")
         with self.assertRaises(Timeout):
-            client.request("GET")
+            client.request("GET", "dummy_path")
         self.assertEqual(mock_request.call_count, 5)
 
     @mock.patch('tap_activecampaign.client.requests.Session.request')
@@ -98,7 +98,7 @@ class TestRequestTimeoutValue(unittest.TestCase):
         client = ActiveCampaignClient(**config)
         client.request("GET", "dummy_path")
 
-        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.0, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
+        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.0, allow_redirects=False, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
 
     @mock.patch('tap_activecampaign.client.requests.Session.request', return_value = MockResponse("", status_code=200))
     @mock.patch('tap_activecampaign.client.ActiveCampaignClient.check_api_token')
@@ -110,7 +110,7 @@ class TestRequestTimeoutValue(unittest.TestCase):
         client = ActiveCampaignClient(**config)
         client.request("GET", "dummy_path")
 
-        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=300, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
+        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=300, allow_redirects=False, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
 
     @mock.patch('tap_activecampaign.client.requests.Session.request', return_value = MockResponse("", status_code=200))
     @mock.patch('tap_activecampaign.client.ActiveCampaignClient.check_api_token')
@@ -122,7 +122,7 @@ class TestRequestTimeoutValue(unittest.TestCase):
         client = ActiveCampaignClient(**config)
         client.request("GET", "dummy_path")
 
-        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=300.0, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
+        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=300.0, allow_redirects=False, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
 
     @mock.patch('tap_activecampaign.client.requests.Session.request', return_value = MockResponse("", status_code=200))
     @mock.patch('tap_activecampaign.client.ActiveCampaignClient.check_api_token')
@@ -134,7 +134,7 @@ class TestRequestTimeoutValue(unittest.TestCase):
         client = ActiveCampaignClient(**config)
         client.request("GET", "dummy_path")
 
-        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.0, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
+        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.0, allow_redirects=False, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
 
     @mock.patch('tap_activecampaign.client.requests.Session.request', return_value = MockResponse("", status_code=200))
     @mock.patch('tap_activecampaign.client.ActiveCampaignClient.check_api_token')
@@ -146,4 +146,4 @@ class TestRequestTimeoutValue(unittest.TestCase):
         client = ActiveCampaignClient(**config)
         client.request("GET", "dummy_path")
 
-        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.5, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
+        mock_request.assert_called_with('GET', 'https://www.activecampaign.com/api/3/dummy_path', stream=True, timeout=100.5, allow_redirects=False, headers={'Api-Token': 'dummy_at', 'Accept': 'application/json', 'User-Agent': 'test_ua'})
