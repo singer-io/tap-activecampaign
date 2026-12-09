@@ -218,10 +218,6 @@ This tap:
 - Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). First pages are prefetched with up to `email_activities_workers` concurrent async requests, buffering at most twice that many first pages. Later pages are fetched sequentially with the existing requests client; records are written in contact order
 - Transformations: camelCase to snake_case, remove links node
 
-## Activities pagination
-
-Activities starts with the `after` bookmark filter. Because unstable offset paging can return overlapping pages and omit records, duplicate IDs trigger one unfiltered history re-read. Records are still filtered against the original bookmark locally, and IDs already returned by the filtered pass are not emitted again. The highest bookmark from both passes is saved only after the re-read succeeds; a failure leaves the prior bookmark unchanged. The fallback can require reading the complete history, but consistent filtered pages do not incur that extra work.
-
 ## Authentication
 
 

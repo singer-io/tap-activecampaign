@@ -10,7 +10,6 @@
   * Recheck the shared rate limit after waiting so delayed async requests cannot resume in an over-limit burst after synchronous page fetching.
   * Reject redirects in the async client so the Api-Token header is not forwarded to a different origin, and omit response content from invalid-JSON logs.
   * Report invalid email_activities_workers values with an explicit configuration error.
-  * Retain the activities paging safeguard from [#59](https://github.com/singer-io/tap-activecampaign/pull/59), restoring it after the unreleased revert in [#63](https://github.com/singer-io/tap-activecampaign/pull/63): overlapping filtered pages trigger an unfiltered re-read, records are deduplicated across passes, and the bookmark is committed only after both passes succeed.
 
 ## 1.7.0
   * Sync email_activities per contact using `filters[subscriberid]`, requesting every contact on each sync, so that all email history is returned [#58](https://github.com/singer-io/tap-activecampaign/pull/58)
