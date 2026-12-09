@@ -256,6 +256,8 @@ This tap:
         "user_agent": "tap-activecampaign <api_user_email@your_company.com>"
       }
     ```
+
+    `api_url` is the API URL from Settings > Developer in ActiveCampaign, e.g. `https://<your-account>.api-us1.com`. It must be HTTPS on the default port, its host must end in `.api-us1.com`, `.activehosted.com` or `.activecampaign.com`, and it must resolve only to public IP addresses. The tap does not follow redirects; a 3xx response fails the request.
     
     Optionally, also create a `state.json` file. `currently_syncing` is an optional attribute used for identifying the last object to be synced in case the job is interrupted mid-stream. The next run would begin where the last job left off.
 

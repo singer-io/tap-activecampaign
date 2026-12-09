@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.1
+  * Stop following redirects, require `api_url` to be an ActiveCampaign host that resolves only to public addresses, and check every request URL against it (SAC-32078)
+
 ## 1.7.0
   * Sync email_activities per contact using `filters[subscriberid]`, requesting every contact on each sync, so that all email history is returned [#58](https://github.com/singer-io/tap-activecampaign/pull/58)
   * Re-read the activities stream without the `after` filter when offset paging returns duplicate rows, which means records were skipped [#59](https://github.com/singer-io/tap-activecampaign/pull/59)
