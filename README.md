@@ -215,7 +215,7 @@ This tap:
 - Data key: emailActivities
 - Primary keys: id
 - Replication strategy: Full Table
-- Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected)
+- Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). First pages are prefetched with up to `email_activities_workers` concurrent async requests, buffering at most twice that many first pages. Later pages are fetched sequentially with the existing requests client; records are written in contact order
 - Transformations: camelCase to snake_case, remove links node
 
 ## Authentication
@@ -223,7 +223,11 @@ This tap:
 
 ## Quick Start
 
-1. Install
+**Upgrading to 1.8.0:** Python 3.10 or later is required; upgrade the runtime before installing. If you cannot upgrade yet, remain on 1.7.0 until migration. The existing CI job uses Python 3.12.
+
+Concurrent `email_activities` requests are enabled by default with four workers. The async client uses environment proxy settings but rejects redirects to protect the API token. Configure the final API URL if redirects are required, or set `email_activities_workers` to `1` to use the previous sequential client.
+
+1. Install (Python 3.10 or later)
 
     Clone this repository, and then install using setup.py. We recommend using a virtualenv:
 
@@ -257,6 +261,10 @@ This tap:
       }
     ```
     
+    Optional: `email_activities_workers` (default `4`, maximum `10`) is an integer setting for concurrent first-page prefetch requests for `email_activities`; `1` requests one contact at a time without async prefetching. Concurrency is enabled by default starting with 1.8.0. Only first pages are buffered ahead of processing, not entire contact histories. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
+
+    Both HTTP clients honor `REQUESTS_CA_BUNDLE`, falling back to `CURL_CA_BUNDLE`, for a custom trusted CA bundle or certificate directory. TLS certificate and hostname verification remain enabled.
+
     Optionally, also create a `state.json` file. `currently_syncing` is an optional attribute used for identifying the last object to be synced in case the job is interrupted mid-stream. The next run would begin where the last job left off.
 
     ```json
