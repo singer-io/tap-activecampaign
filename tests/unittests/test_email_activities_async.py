@@ -340,7 +340,7 @@ class TestAsyncContactRequests(unittest.TestCase):
 class TestAsyncClient(unittest.TestCase):
     """AsyncActiveCampaignClient against a local aiohttp server."""
 
-    def _serve(self, handler, coro_factory):
+    def _serve(self, handler, coro_factory, timeout=30):
         async def main():
             app = web.Application()
             app.router.add_get('/api/3/{path}', handler)
@@ -350,7 +350,7 @@ class TestAsyncClient(unittest.TestCase):
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
             try:
-                client = AsyncActiveCampaignClient('http://127.0.0.1:%d' % port, 'token', 'agent', 30, 4)
+                client = AsyncActiveCampaignClient('http://127.0.0.1:%d' % port, 'token', 'agent', timeout, 4)
                 async with client:
                     return await coro_factory(client)
             finally:
@@ -449,6 +449,24 @@ class TestAsyncClient(unittest.TestCase):
 
         self.assertEqual(self._serve(handler, lambda c: c.get('contacts')), {'ok': 1})
         self.assertEqual(statuses, [])
+
+    @patch('backoff._async.asyncio.sleep')
+    def test_total_timeout_is_retried(self, _sleep):
+        calls = []
+
+        async def handler(_request):
+            calls.append(1)
+            if len(calls) == 1:
+                loop = asyncio.get_running_loop()
+                delayed = loop.create_future()
+                loop.call_later(0.8, delayed.set_result, None)
+                await delayed
+            return web.json_response({'ok': 1})
+
+        with patch('tap_activecampaign.client.REQUEST_LIMITER.wait_async'):
+            result = self._serve(handler, lambda c: c.get('contacts'), timeout=0.3)
+        self.assertEqual(result, {'ok': 1})
+        self.assertEqual(len(calls), 2)
 
     @patch('backoff._async.asyncio.sleep')
     def test_gives_up_after_five_tries(self, _sleep):

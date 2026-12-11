@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.8.0
+  * Retry async request timeouts on Python 3.10, matching the behavior on newer Python versions.
   * Upgrade note: this release requires Python 3.10 or later (aiohttp 3.14.5 and the `anext()` builtin require it). Upgrade your runtime before installing; deployments on older Python versions must stay on the 1.7.0 release until migrated. CI uses Python 3.12.
   * Honor `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` in the async client, matching the synchronous client's custom CA settings while retaining TLS verification.
   * Add default-on concurrent first-page requests for email_activities with asyncio and aiohttp (`email_activities_workers`, default 4; set `1` to opt out and use the existing sequential requests client), and share the 5 requests/second limit between both clients. Every contact is still requested on every sync and records are written in the same order [#65](https://github.com/singer-io/tap-activecampaign/pull/65)
