@@ -1,5 +1,4 @@
 import asyncio
-from collections import deque
 import singer
 from singer import metrics, metadata, Transformer, utils
 from singer.utils import strptime_to_utc
@@ -13,8 +12,7 @@ from tap_activecampaign.exceptions import (
 
 LOGGER = singer.get_logger()
 
-# One-at-a-time contact requests average ~1.7/s against the 5/s API limit, which the clients enforce together.
-DEFAULT_WORKERS = 4
+DEFAULT_WORKERS = 1
 # Upper bound on concurrent email_activities requests (and on the aiohttp connection pool).
 MAX_WORKERS = 10
 CONTACTS_PAGE_SIZE = 100
@@ -1166,7 +1164,7 @@ class EmailActivities(ActiveCampaign):
                     raise ValueError
                 worker_count = int(workers)
             except ValueError as err:
-                message = 'email_activities_workers must be an integer (default 4, maximum 10; use 1 for sequential requests)'
+                message = 'email_activities_workers must be an integer (default 1, maximum 10; use 1 for sequential requests)'
                 LOGGER.critical(message)
                 raise ValueError(message) from err
             self.workers = max(1, min(worker_count, MAX_WORKERS))
@@ -1247,13 +1245,13 @@ class EmailActivities(ActiveCampaign):
         return '&'.join('%s=%s' % (key, value) for key, value in params.items())
 
     async def _fetch_first_page(self, client, semaphore, contact_id):
-        """Store the first response or error for processing in contact order."""
+        """Store the first response or error for processing when ready."""
         params = self._first_page_params(contact_id)
         try:
             async with semaphore:
                 data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
         except Exception as err:  # pylint: disable=broad-except
-            return {params: err}  # re-raised in contact order by _PrefetchedClient
+            return {params: err}  # re-raised by _PrefetchedClient
         return {params: data}
 
     async def _sync_all_contacts_async(self, catalog, state, start_date):
@@ -1261,41 +1259,47 @@ class EmailActivities(ActiveCampaign):
         Prefetch only the first page of up to `workers * 2` contacts, with at most `workers`
         concurrent async requests. Later pages use the existing synchronous client as each
         contact is processed, so whole contact histories are never buffered ahead of writing.
-        Processing, writing and error handling happen here in contact order.
+        Process ready contacts without waiting for a slower earlier contact. Pages within each
+        contact remain ordered, and only one contact is transformed/written at a time.
         """
         total = 0
         async with self.client.async_client(self.workers) as client:
             semaphore = asyncio.Semaphore(self.workers)
             contact_ids = self._contact_ids_async(client)
-            pending = deque()  # (contact_id, task), or (None, error) for a failed contacts page
+            pending = {}  # task -> contact_id
+            contacts_error = None
 
             async def fill():
-                while len(pending) < self.workers * 2:
+                nonlocal contacts_error
+                while contacts_error is None and len(pending) < self.workers * 2:
                     try:
                         contact_id = await anext(contact_ids)
                     except StopAsyncIteration:
                         return
                     except Exception as err:  # pylint: disable=broad-except
-                        # Raised once the contacts before it are written, as the sequential sync does.
-                        pending.append((None, err))
+                        # Drain the already scheduled contacts before reporting pagination failure.
+                        contacts_error = err
                         return
-                    pending.append((contact_id, asyncio.create_task(
-                        self._fetch_first_page(client, semaphore, contact_id))))
+                    task = asyncio.create_task(self._fetch_first_page(client, semaphore, contact_id))
+                    pending[task] = contact_id
 
             try:
                 await fill()
                 while pending:
-                    contact_id, item = pending.popleft()
-                    if contact_id is None:
-                        raise item
+                    await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    item = next(task for task in pending if task.done())
+                    contact_id = pending.pop(item)
                     responses = await item
                     # Keep blocking pagination/output off the loop used by in-flight requests.
                     total += await asyncio.to_thread(
                         self._sync_contact, catalog, state, start_date, contact_id,
                         _PrefetchedClient(self.client, responses))
+                    del responses, item
                     await fill()
+                if contacts_error is not None:
+                    raise contacts_error
             finally:
-                tasks = [item for contact_id, item in pending if contact_id is not None]
+                tasks = list(pending)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

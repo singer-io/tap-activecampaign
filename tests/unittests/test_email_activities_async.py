@@ -20,6 +20,7 @@ from singer.catalog import Catalog, CatalogEntry, Schema
 from tap_activecampaign.client import ActiveCampaignClient, AsyncActiveCampaignClient, RateLimiter
 from tap_activecampaign.exceptions import (
     ActiveCampaignError,
+    EmailActivitiesConflictError,
     ActiveCampaignNotFoundError,
     ActiveCampaignUnprocessableEntityError,
     Server5xxError,
@@ -163,30 +164,35 @@ class TestAsyncContactRequests(unittest.TestCase):
             EmailActivities._ids_from_contacts_page({'contacts': [{'id': 1}, {'id': '2'}]}, 0),
             [1, '2'])
 
-    def test_same_records_in_same_order_as_one_worker(self):
+    def test_same_records_as_one_worker(self):
         ids = range(1, 251)
         total_1, written_1 = _run(FakeApi(ids), workers=1)
         total_4, written_4 = _run(FakeApi(ids), workers=4)
 
-        self.assertEqual(written_4, written_1)
+        self.assertCountEqual(written_4, written_1)
         self.assertEqual(total_4, total_1)
         self.assertEqual(total_4, 500)
 
-    def test_one_worker_uses_only_the_requests_client(self):
-        api = FakeApi(range(1, 21))
-        client = _client(api)
-        with patch('singer.messages.write_record'), patch('singer.write_state'):
-            EmailActivities(client).sync_for_all_contacts(_catalog(), {}, START_DATE, workers=1)
-        client.async_client.assert_not_called()
-        self.assertEqual(len(api.sync_calls), len(api.calls))
+    def test_default_and_one_worker_use_only_the_requests_client(self):
+        for workers in (None, '', 1):
+            with self.subTest(workers=workers):
+                api = FakeApi(range(1, 21))
+                client = _client(api)
+                with patch('singer.messages.write_record'), patch('singer.write_state'):
+                    total = EmailActivities(client).sync_for_all_contacts(
+                        _catalog(), {}, START_DATE, workers=workers)
+                self.assertEqual(total, 40)
+                client.async_client.assert_not_called()
+                self.assertEqual(len(api.sync_calls), len(api.calls))
 
     def test_only_first_pages_are_prefetched_with_the_async_client(self):
         api = FakeApi([1, 2, 3], emails_per_contact=230)
         _run(api, workers=4)
-        self.assertEqual(api.sync_calls, [
-            ('emailActivities', 'offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact))
-            for contact in (1, 2, 3) for offset in (100, 200)
-        ])
+        for contact in (1, 2, 3):
+            self.assertEqual(
+                [call for call in api.sync_calls if call[1].endswith('filters[subscriberid]=%s' % contact)],
+                [('emailActivities', 'offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact))
+                 for offset in (100, 200)])
 
     def test_prefetch_does_not_buffer_all_pages_before_processing(self):
         api = FakeApi(range(1, 31), emails_per_contact=230)
@@ -209,7 +215,50 @@ class TestAsyncContactRequests(unittest.TestCase):
             total = stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
 
         self.assertEqual(total, 30 * 230)
-        self.assertEqual(processed, [str(contact) for contact in range(1, 31)])
+        self.assertCountEqual(processed, [str(contact) for contact in range(1, 31)])
+
+    def test_slow_contact_does_not_block_other_contacts_or_fill_buffer(self):
+        async def run():
+            api = FakeApi(range(1, 31), emails_per_contact=230)
+            original_get = api.get_async
+            release = asyncio.Event()
+            processed = []
+            written = []
+            stream = EmailActivities(_client(api))
+            stream.workers = 4
+            sync_contact = stream._sync_contact
+
+            async def delayed_get(path, params=None, **kwargs):
+                if path == 'emailActivities' and params.endswith('filters[subscriberid]=1'):
+                    await release.wait()
+                return await original_get(path, params=params, **kwargs)
+
+            def process_contact(catalog, state, start_date, contact_id, client):
+                first_pages = [p for p in api.email_calls() if p.startswith('offset=0&')]
+                self.assertLessEqual(len(first_pages) - len(processed), stream.workers * 2)
+                processed.append(int(contact_id))
+                if len(processed) == 10:
+                    loop.call_soon_threadsafe(release.set)
+                return sync_contact(catalog, state, start_date, contact_id, client)
+
+            api.get_async = delayed_get
+            loop = asyncio.get_running_loop()
+            with patch.object(stream, '_sync_contact', side_effect=process_contact), \
+                    patch('singer.messages.write_record',
+                          side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
+                    patch('singer.write_state'):
+                total = await asyncio.wait_for(
+                    stream._sync_all_contacts_async(_catalog(), {}, START_DATE), timeout=5)
+            self.assertNotIn(1, processed[:10])
+            self.assertCountEqual(processed, range(1, 31))
+            self.assertEqual(total, 6900)
+            self.assertEqual(len(set(written)), total)
+            for contact in range(1, 31):
+                self.assertEqual(
+                    [record for record in written if record // 1000 == contact],
+                    list(range(contact * 1000, contact * 1000 + 230)))
+
+        asyncio.run(run())
 
     def test_every_contact_is_requested_exactly_once(self):
         api = FakeApi(range(1, 251))
@@ -229,14 +278,10 @@ class TestAsyncContactRequests(unittest.TestCase):
         _run(api, workers=1)
         self.assertEqual(api.max_in_flight, 1)
 
-    def test_workers_are_capped_and_empty_string_means_default(self):
+    def test_workers_are_capped(self):
         api = FakeApi(range(1, 31), latency=0.01)
         _run(api, workers=500)
         self.assertLessEqual(api.max_in_flight, MAX_WORKERS)
-
-        api = FakeApi(range(1, 31), latency=0.01)
-        _, written = _run(api, workers='')
-        self.assertEqual(len(written), 60)
 
     def test_invalid_workers_fail_before_requests_or_output(self):
         for workers in ('many', '2.5', [], {}, 2.5, True):
@@ -276,7 +321,9 @@ class TestAsyncContactRequests(unittest.TestCase):
 
         self.assertEqual(len(written), 690)
         self.assertEqual(len(set(written)), 690)
-        self.assertEqual(written, sorted(written))
+        for contact in (1, 2, 3):
+            contact_records = [record for record in written if record // 1000 == contact]
+            self.assertEqual(contact_records, sorted(contact_records))
         self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=2' in p]), 3)
 
     def test_exactly_full_last_page_requests_one_empty_page(self):
@@ -285,7 +332,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(len(written), 400)
         self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=1' in p]), 3)
 
-    def test_repeated_page_stops_prefetching_and_raises_in_order(self):
+    def test_repeated_page_stops_prefetching_and_raises(self):
         api = FakeApi(range(1, 6), emails_per_contact=150, repeat_pages={3})
         written = []
         stream = EmailActivities(_client(api))
@@ -295,7 +342,7 @@ class TestAsyncContactRequests(unittest.TestCase):
                 stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
 
         self.assertEqual(len([p for p in api.email_calls() if 'filters[subscriberid]=3' in p]), 2)
-        self.assertEqual({w // 1000 for w in written}, {1, 2, 3})
+        self.assertEqual(len([w for w in written if w // 1000 == 3]), 100)
 
     def test_deleted_contact_is_skipped_and_others_still_written(self):
         api = FakeApi(range(1, 21), not_found={5})
@@ -304,7 +351,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(len(written), 38)
         self.assertFalse(any(w // 1000 == 5 for w in written))
 
-    def test_error_is_raised_at_that_contact_after_earlier_contacts_were_written(self):
+    def test_contact_error_is_raised_and_client_restored(self):
         api = FakeApi(range(1, 21), fail={7: RuntimeError('boom')})
         written = []
         client = _client(api)
@@ -315,7 +362,7 @@ class TestAsyncContactRequests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'boom'):
                 stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
 
-        self.assertEqual({w // 1000 for w in written}, {1, 2, 3, 4, 5, 6})
+        self.assertFalse(any(w // 1000 == 7 for w in written))
         self.assertIs(stream.client, client)
 
     def test_malformed_contacts_page_is_raised_after_earlier_contacts_were_written(self):
@@ -439,6 +486,36 @@ class TestAsyncClient(unittest.TestCase):
             self._serve(handler, lambda c: c.get('contacts'))
 
     @patch('backoff._async.asyncio.sleep')
+    def test_email_activities_conflict_retries_three_times_then_succeeds(self, _sleep):
+        calls = []
+
+        async def handler(_request):
+            calls.append(1)
+            if len(calls) <= 3:
+                return web.json_response({'message': 'Conflict'}, status=409)
+            return web.json_response({'emailActivities': [{'id': '1'}]})
+
+        with patch('tap_activecampaign.client.REQUEST_LIMITER.wait_async'):
+            result = self._serve(handler, lambda c: c.get('emailActivities'))
+        self.assertEqual(result, {'emailActivities': [{'id': '1'}]})
+        self.assertEqual(len(calls), 4)
+
+    @patch('backoff._async.asyncio.sleep')
+    def test_conflict_retry_limit_and_endpoint_scope(self, _sleep):
+        for path, expected_calls in (('emailActivities', 4), ('contacts', 1)):
+            with self.subTest(path=path):
+                calls = []
+
+                async def handler(_request):
+                    calls.append(1)
+                    return web.json_response({'message': 'Conflict'}, status=409)
+
+                with patch('tap_activecampaign.client.REQUEST_LIMITER.wait_async'), \
+                        self.assertRaisesRegex(ActiveCampaignError, 'HTTP-error-code: 409'):
+                    self._serve(handler, lambda c: c.get(path))
+                self.assertEqual(len(calls), expected_calls)
+
+    @patch('backoff._async.asyncio.sleep')
     def test_429_and_5xx_are_retried(self, _sleep):
         statuses = [429, 503]
 
@@ -479,6 +556,43 @@ class TestAsyncClient(unittest.TestCase):
         with self.assertRaises(Server5xxError):
             self._serve(handler, lambda c: c.get('contacts'))
         self.assertEqual(len(calls), 5)
+
+
+class TestSyncConflictRetries(unittest.TestCase):
+
+    @patch('backoff._sync.time.sleep')
+    @patch('tap_activecampaign.client.REQUEST_LIMITER.wait')
+    @patch('tap_activecampaign.client.is_api_url_valid', return_value=True)
+    @patch.object(ActiveCampaignClient, 'check_api_token', return_value=True)
+    @patch('tap_activecampaign.client.requests.Session.request')
+    def test_conflict_retries_are_bounded_and_only_for_email_activity_gets(
+            self, request, _token, _url, _limit, sleep):
+        conflict = MagicMock(status_code=409)
+        conflict.json.return_value = {'message': 'Conflict'}
+        success = MagicMock(status_code=200)
+        success.json.return_value = {'emailActivities': [{'id': '1'}]}
+        cases = [
+            ('GET', 'emailActivities', [conflict] * 3 + [success], 4, None),
+            ('GET', 'emailActivities', [conflict] * 4, 4, EmailActivitiesConflictError),
+            ('GET', 'contacts', [conflict], 1, ActiveCampaignError),
+            ('POST', 'emailActivities', [conflict], 1, ActiveCampaignError),
+        ]
+        for method, path, responses, expected_calls, error in cases:
+            with self.subTest(method=method, path=path, succeeds=error is None):
+                request.reset_mock()
+                sleep.reset_mock()
+                request.side_effect = responses
+                client = ActiveCampaignClient('https://example.com', 'token')
+                if error:
+                    with self.assertRaisesRegex(error, 'HTTP-error-code: 409'):
+                        if method == 'GET':
+                            client.get(path)
+                        else:
+                            client.post(path)
+                else:
+                    self.assertEqual(client.get(path), success.json.return_value)
+                self.assertEqual(request.call_count, expected_calls)
+                self.assertEqual(sleep.call_count, expected_calls - 1)
 
 
 class TestCustomCABundles(unittest.TestCase):

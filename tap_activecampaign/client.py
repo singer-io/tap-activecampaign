@@ -19,6 +19,7 @@ from tap_activecampaign.exceptions import (
     Server5xxError,
     Server429Error,
     ActiveCampaignError,
+    EmailActivitiesConflictError,
     ActiveCampaignBadRequestError,
     ActiveCampaignUnauthorizedError,
     ActiveCampaignForbiddenError,
@@ -115,7 +116,7 @@ def get_exception_for_status_code(status_code):
 #     }
 #   ]
 # }
-def raise_for_error(response):
+def raise_for_error(response, retry_conflict=False):
     # If the response contains an `errors` object with multiple errors, prepare an error message containing the title of all errors in the `errors` object.
     # Otherwise prepare a custom default message and raise the exception.
 
@@ -123,9 +124,9 @@ def raise_for_error(response):
         response_json = response.json() # retrieve json response
     except Exception:
         response_json = {}
-    raise error_for_status(response.status_code, response_json) from None
+    raise error_for_status(response.status_code, response_json, retry_conflict=retry_conflict) from None
 
-def error_for_status(status_code, response_json):
+def error_for_status(status_code, response_json, retry_conflict=False):
     """Build the exception for an error response; shared by the requests and aiohttp clients."""
     if not isinstance(response_json, dict):
         response_json = {}
@@ -143,6 +144,8 @@ def error_for_status(status_code, response_json):
                 status_code, {}).get("message", "Unknown Error")))
 
     exc = get_exception_for_status_code(status_code)
+    if status_code == 409 and retry_conflict:
+        exc = EmailActivitiesConflictError
 
     return exc(message)
 
@@ -268,7 +271,7 @@ class ActiveCampaignClient(object):
             timer.tags[metrics.Tag.http_status_code] = response.status_code
 
         if response.status_code != 200:
-            raise_for_error(response)
+            raise_for_error(response, retry_conflict=method == 'GET' and path == 'emailActivities')
 
         # Log invalid JSON (e.g. unterminated string errors)
         try:
@@ -284,6 +287,7 @@ class ActiveCampaignClient(object):
 
         return response_json
 
+    @backoff.on_exception(backoff.expo, EmailActivitiesConflictError, max_tries=4, factor=2)
     def get(self, path, api_version=None, **kwargs):
         return self.request('GET', path=path, api_version=api_version, **kwargs)
 
@@ -335,6 +339,7 @@ class AsyncActiveCampaignClient:
         return URL(requests.utils.requote_uri(url), encoded=True)
 
     # Backoff for Server5xxError, Server429Error, OSError, aiohttp connection errors and timeouts.
+    @backoff.on_exception(backoff.expo, EmailActivitiesConflictError, max_tries=4, factor=2)
     @backoff.on_exception(backoff.expo,
                           (Exception),
                           giveup=lambda e: not should_retry_error(e),
@@ -353,7 +358,7 @@ class AsyncActiveCampaignClient:
                 response_json = json.loads(body)
             except Exception:
                 response_json = {}
-            raise error_for_status(response.status, response_json)
+            raise error_for_status(response.status, response_json, retry_conflict=path == 'emailActivities')
 
         if body == b"":
             # Handling empty response b'' given by ActiveCampaign APIs
