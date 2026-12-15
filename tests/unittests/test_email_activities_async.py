@@ -173,7 +173,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(total_4, total_1)
         self.assertEqual(total_4, 500)
 
-    def test_default_and_one_worker_use_only_the_requests_client(self):
+    def test_default_uses_two_async_workers_and_one_worker_remains_sequential(self):
         for workers in (None, '', 1):
             with self.subTest(workers=workers):
                 api = FakeApi(range(1, 21))
@@ -182,42 +182,43 @@ class TestAsyncContactRequests(unittest.TestCase):
                     total = EmailActivities(client).sync_for_all_contacts(
                         _catalog(), {}, START_DATE, workers=workers)
                 self.assertEqual(total, 40)
-                client.async_client.assert_not_called()
-                self.assertEqual(len(api.sync_calls), len(api.calls))
+                if workers == 1:
+                    client.async_client.assert_not_called()
+                    self.assertEqual(len(api.sync_calls), len(api.calls))
+                else:
+                    client.async_client.assert_called_once_with(2)
+                    self.assertEqual(api.sync_calls, [])
 
-    def test_only_first_pages_are_prefetched_with_the_async_client(self):
+    def test_all_activity_pages_use_the_async_client(self):
         api = FakeApi([1, 2, 3], emails_per_contact=230)
         _run(api, workers=4)
+        self.assertEqual(api.sync_calls, [])
         for contact in (1, 2, 3):
             self.assertEqual(
-                [call for call in api.sync_calls if call[1].endswith('filters[subscriberid]=%s' % contact)],
-                [('emailActivities', 'offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact))
-                 for offset in (100, 200)])
+                [params for params in api.email_calls()
+                 if params.endswith('filters[subscriberid]=%s' % contact)],
+                ['offset={}&limit=100&filters[subscriberid]={}'.format(offset, contact)
+                 for offset in (0, 100, 200)])
 
     def test_prefetch_does_not_buffer_all_pages_before_processing(self):
         api = FakeApi(range(1, 31), emails_per_contact=230)
         stream = EmailActivities(_client(api))
-        sync_contact = stream._sync_contact
+        process_records = EmailActivities.process_records
         processed = []
 
-        def process_contact(catalog, state, start_date, contact_id, client):
-            calls = api.email_calls()
-            first_pages = [params for params in calls if params.startswith('offset=0&')]
-            self.assertLessEqual(len(first_pages) - len(processed), stream.workers * 2)
-            if not processed:
-                self.assertGreater(len(calls), 0)
-                self.assertTrue(all(params.startswith('offset=0&') for params in calls))
-            processed.append(contact_id)
-            return sync_contact(catalog, state, start_date, contact_id, client)
+        def process_page(contact_stream, **kwargs):
+            self.assertLessEqual(len(api.email_calls()) - len(processed), stream.workers * 2)
+            processed.append(kwargs['parent_id'])
+            return process_records(contact_stream, **kwargs)
 
-        with patch.object(stream, '_sync_contact', side_effect=process_contact), \
+        with patch.object(EmailActivities, 'process_records', new=process_page), \
                 patch('singer.messages.write_record'), patch('singer.write_state'):
             total = stream.sync_for_all_contacts(_catalog(), {}, START_DATE, workers=4)
 
         self.assertEqual(total, 30 * 230)
-        self.assertCountEqual(processed, [str(contact) for contact in range(1, 31)])
+        self.assertCountEqual(processed, [str(contact) for contact in range(1, 31) for _ in range(3)])
 
-    def test_slow_contact_does_not_block_other_contacts_or_fill_buffer(self):
+    def test_slow_later_page_does_not_block_other_contacts_or_fill_buffer(self):
         async def run():
             api = FakeApi(range(1, 31), emails_per_contact=230)
             original_get = api.get_async
@@ -226,37 +227,126 @@ class TestAsyncContactRequests(unittest.TestCase):
             written = []
             stream = EmailActivities(_client(api))
             stream.workers = 4
-            sync_contact = stream._sync_contact
+            process_records = EmailActivities.process_records
 
             async def delayed_get(path, params=None, **kwargs):
-                if path == 'emailActivities' and params.endswith('filters[subscriberid]=1'):
+                if path == 'emailActivities' and params == 'offset=100&limit=100&filters[subscriberid]=1':
                     await release.wait()
                 return await original_get(path, params=params, **kwargs)
 
-            def process_contact(catalog, state, start_date, contact_id, client):
-                first_pages = [p for p in api.email_calls() if p.startswith('offset=0&')]
-                self.assertLessEqual(len(first_pages) - len(processed), stream.workers * 2)
-                processed.append(int(contact_id))
-                if len(processed) == 10:
+            def process_page(contact_stream, **kwargs):
+                self.assertLessEqual(len(api.email_calls()) - len(processed), stream.workers * 2)
+                processed.append(int(kwargs['parent_id']))
+                if len(set(processed) - {1}) >= 10:
                     loop.call_soon_threadsafe(release.set)
-                return sync_contact(catalog, state, start_date, contact_id, client)
+                return process_records(contact_stream, **kwargs)
 
             api.get_async = delayed_get
             loop = asyncio.get_running_loop()
-            with patch.object(stream, '_sync_contact', side_effect=process_contact), \
+            with patch.object(EmailActivities, 'process_records', new=process_page), \
                     patch('singer.messages.write_record',
                           side_effect=lambda s, r, **kw: written.append(int(r['id']))), \
                     patch('singer.write_state'):
                 total = await asyncio.wait_for(
                     stream._sync_all_contacts_async(_catalog(), {}, START_DATE), timeout=5)
-            self.assertNotIn(1, processed[:10])
-            self.assertCountEqual(processed, range(1, 31))
+            second_page = processed.index(1, processed.index(1) + 1)
+            self.assertGreaterEqual(len(set(processed[:second_page]) - {1}), 10)
+            self.assertCountEqual(processed, [contact for contact in range(1, 31) for _ in range(3)])
             self.assertEqual(total, 6900)
             self.assertEqual(len(set(written)), total)
             for contact in range(1, 31):
                 self.assertEqual(
                     [record for record in written if record // 1000 == contact],
                     list(range(contact * 1000, contact * 1000 + 230)))
+
+        asyncio.run(run())
+
+    def test_slow_writer_bounds_fetched_pages_and_serializes_output(self):
+        async def run():
+            api = FakeApi(range(1, 31), emails_per_contact=230)
+            stream = EmailActivities(_client(api))
+            stream.workers = 4
+            entered = asyncio.Event()
+            release = threading.Event()
+            calls = []
+            loop = asyncio.get_running_loop()
+            process_records = EmailActivities.process_records
+
+            def blocked_writer(contact_stream, **kwargs):
+                calls.append(kwargs['parent_id'])
+                if len(calls) == 1:
+                    loop.call_soon_threadsafe(entered.set)
+                    if not release.wait(5):
+                        raise RuntimeError('Writer was not released')
+                return process_records(contact_stream, **kwargs)
+
+            with patch.object(EmailActivities, 'process_records', new=blocked_writer), \
+                    patch('singer.messages.write_record'), patch('singer.write_state'):
+                task = asyncio.create_task(stream._sync_all_contacts_async(_catalog(), {}, START_DATE))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    await asyncio.sleep(0.1)
+                    self.assertLessEqual(len(api.email_calls()), stream.workers * 2)
+                    self.assertEqual(len(calls), 1)
+                finally:
+                    release.set()
+                    total = await asyncio.wait_for(task, timeout=5)
+                self.assertEqual(total, 6900)
+
+        asyncio.run(run())
+
+    def test_later_page_failure_is_not_skipped(self):
+        api = FakeApi([1, 2, 3], emails_per_contact=230)
+        original_get = api.get_async
+
+        async def fail_later(path, params=None, **kwargs):
+            if params == 'offset=100&limit=100&filters[subscriberid]=2':
+                raise RuntimeError('Later page failed')
+            return await original_get(path, params=params, **kwargs)
+
+        api.get_async = fail_later
+        with self.assertRaisesRegex(RuntimeError, 'Later page failed'):
+            _run(api, workers=4)
+        self.assertNotIn('offset=200&limit=100&filters[subscriberid]=2', api.email_calls())
+        self.assertEqual(api.sync_calls, [])
+
+    def test_cancellation_waits_for_active_writer_before_closing_client(self):
+        async def run():
+            api = FakeApi(range(1, 21), emails_per_contact=230)
+            client = _client(api)
+            async_client = FakeAsyncClient(api)
+            client.async_client.side_effect = None
+            client.async_client.return_value = async_client
+            stream = EmailActivities(client)
+            stream.workers = 4
+            entered = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            process_records = EmailActivities.process_records
+
+            def blocked_writer(contact_stream, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise RuntimeError('Writer was not released')
+                return process_records(contact_stream, **kwargs)
+
+            with patch.object(EmailActivities, 'process_records', new=blocked_writer), \
+                    patch('singer.messages.write_record') as write, patch('singer.write_state'):
+                task = asyncio.create_task(stream._sync_all_contacts_async(_catalog(), {}, START_DATE))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    task.cancel()
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(task.done())
+                    self.assertFalse(async_client.closed)
+                finally:
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertTrue(async_client.closed)
+                written = write.call_count
+                await asyncio.sleep(0.05)
+                self.assertEqual(write.call_count, written)
 
         asyncio.run(run())
 
@@ -302,7 +392,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         stream.params = {'orders[id]': 'ASC'}
         with patch('singer.messages.write_record'), patch('singer.write_state'):
             stream._sync_contact(_catalog(), {}, START_DATE, '7', client)
-        self.assertEqual(api.email_calls(), [stream._first_page_params('7')])
+        self.assertEqual(api.email_calls(), [stream._page_params('7', 0)])
 
     def test_sync_passes_worker_configuration_to_email_activities(self):
         client = MagicMock()

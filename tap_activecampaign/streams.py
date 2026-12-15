@@ -1,4 +1,5 @@
 import asyncio
+from copy import copy
 import singer
 from singer import metrics, metadata, Transformer, utils
 from singer.utils import strptime_to_utc
@@ -12,7 +13,7 @@ from tap_activecampaign.exceptions import (
 
 LOGGER = singer.get_logger()
 
-DEFAULT_WORKERS = 1
+DEFAULT_WORKERS = 2
 # Upper bound on concurrent email_activities requests (and on the aiohttp connection pool).
 MAX_WORKERS = 10
 CONTACTS_PAGE_SIZE = 100
@@ -1164,7 +1165,7 @@ class EmailActivities(ActiveCampaign):
                     raise ValueError
                 worker_count = int(workers)
             except ValueError as err:
-                message = 'email_activities_workers must be an integer (default 1, maximum 10; use 1 for sequential requests)'
+                message = 'email_activities_workers must be an integer (default 2, maximum 10; use 1 for sequential requests)'
                 LOGGER.critical(message)
                 raise ValueError(message) from err
             self.workers = max(1, min(worker_count, MAX_WORKERS))
@@ -1227,11 +1228,12 @@ class EmailActivities(ActiveCampaign):
             if has_more:
                 last_id = int(contact_ids[-1])
 
-    async def _contact_ids_async(self, client):
+    async def _contact_ids_async(self, client, semaphore):
         last_id = 0
         has_more = True
         while has_more:
-            data = await client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
+            async with semaphore:
+                data = await client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
             contact_ids = self._ids_from_contacts_page(data, last_id)
             for contact_id in contact_ids:
                 yield contact_id
@@ -1239,33 +1241,57 @@ class EmailActivities(ActiveCampaign):
             if has_more:
                 last_id = int(contact_ids[-1])
 
-    def _first_page_params(self, contact_id):
-        # Must match the query string `sync` builds for a contact's first page.
-        params = {'offset': 0, 'limit': self.page_size, **self.params, self.parent_query_field: contact_id}
+    def _page_params(self, contact_id, offset):
+        # Must match the query string `sync` builds for a contact's pages.
+        params = {'offset': offset, 'limit': self.page_size, **self.params, self.parent_query_field: contact_id}
         return '&'.join('%s=%s' % (key, value) for key, value in params.items())
 
-    async def _fetch_first_page(self, client, semaphore, contact_id):
-        """Store the first response or error for processing when ready."""
-        params = self._first_page_params(contact_id)
-        try:
-            async with semaphore:
-                data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
-        except Exception as err:  # pylint: disable=broad-except
-            return {params: err}  # re-raised by _PrefetchedClient
-        return {params: data}
+    async def _sync_contact_async(self, client, semaphore, writer_lock, contact_id, catalog, state, start_date):
+        """Fetch one page at a time; serialize page processing across all contact chains."""
+        stream = copy(self)
+        stream._page_ids_seen = set()
+        last_datetime = self.get_bookmark(state, self.stream_name, start_date)
+        max_bookmark_value = last_datetime
+        endpoint_total, total_records, record_count = 0, 0, self.page_size
+        page, offset = 1, 0
+        while offset <= total_records:
+            params = self._page_params(contact_id, offset)
+            LOGGER.info('URL for Stream %s: %s%s?%s', self.stream_name, self.client.base_url, self.path, params)
+            try:
+                async with semaphore:
+                    data = await client.get(path=self.path, params=params, endpoint=self.stream_name)
+            except Exception as err:  # pylint: disable=broad-except
+                data = err  # Preserve the existing 404 handling and propagate all other failures.
+            stream.client = _PrefetchedClient(self.client, {params: data})
+            async with writer_lock:
+                processing = asyncio.create_task(asyncio.to_thread(
+                    stream.get_and_transform_records,
+                    querystring=params, path=self.path, max_bookmark_value=max_bookmark_value,
+                    state=state, catalog=catalog, start_date=start_date, last_datetime=last_datetime,
+                    endpoint_total=endpoint_total, limit=self.page_size, total_records=total_records,
+                    record_count=record_count, page=page, offset=offset,
+                    parent=self.parent, parent_id=contact_id, selected_streams=[self.stream_name]))
+                try:
+                    result = await asyncio.shield(processing)
+                except asyncio.CancelledError:
+                    # A running writer thread cannot be cancelled; finish it before releasing the lock.
+                    await processing
+                    raise
+            endpoint_total, total_records, record_count, page, offset, max_bookmark_value = result
+            del data, processing
+        return endpoint_total
 
     async def _sync_all_contacts_async(self, catalog, state, start_date):
         """
-        Prefetch only the first page of up to `workers * 2` contacts, with at most `workers`
-        concurrent async requests. Later pages use the existing synchronous client as each
-        contact is processed, so whole contact histories are never buffered ahead of writing.
-        Process ready contacts without waiting for a slower earlier contact. Pages within each
-        contact remain ordered, and only one contact is transformed/written at a time.
+        Run at most `workers * 2` contact chains, each holding only one fetched page.
+        At most `workers` API requests run concurrently, and one page is written at a time.
+        A contact fetches its next page only after its current page has been processed.
         """
         total = 0
         async with self.client.async_client(self.workers) as client:
             semaphore = asyncio.Semaphore(self.workers)
-            contact_ids = self._contact_ids_async(client)
+            writer_lock = asyncio.Lock()
+            contact_ids = self._contact_ids_async(client, semaphore)
             pending = {}  # task -> contact_id
             contacts_error = None
 
@@ -1280,7 +1306,8 @@ class EmailActivities(ActiveCampaign):
                         # Drain the already scheduled contacts before reporting pagination failure.
                         contacts_error = err
                         return
-                    task = asyncio.create_task(self._fetch_first_page(client, semaphore, contact_id))
+                    task = asyncio.create_task(self._sync_contact_async(
+                        client, semaphore, writer_lock, contact_id, catalog, state, start_date))
                     pending[task] = contact_id
 
             try:
@@ -1288,13 +1315,9 @@ class EmailActivities(ActiveCampaign):
                 while pending:
                     await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                     item = next(task for task in pending if task.done())
-                    contact_id = pending.pop(item)
-                    responses = await item
-                    # Keep blocking pagination/output off the loop used by in-flight requests.
-                    total += await asyncio.to_thread(
-                        self._sync_contact, catalog, state, start_date, contact_id,
-                        _PrefetchedClient(self.client, responses))
-                    del responses, item
+                    pending.pop(item)
+                    total += await item
+                    del item
                     await fill()
                 if contacts_error is not None:
                     raise contacts_error

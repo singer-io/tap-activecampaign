@@ -215,7 +215,7 @@ This tap:
 - Data key: emailActivities
 - Primary keys: id
 - Replication strategy: Full Table
-- Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). With multiple workers, first pages are prefetched with up to `email_activities_workers` concurrent async requests, buffering at most twice that many first pages. Ready contacts are processed without waiting for slower earlier contacts. Later pages are fetched sequentially with the existing requests client; pages within each contact remain ordered, but cross-contact record order can change. Errors still fail the sync without silently skipping records
+- Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). With multiple workers, all activity pages use the async client, with up to `email_activities_workers` concurrent API requests. At most twice that many contact chains are active, each holding one fetched page. Each contact's next page is fetched only after its current page is processed by the single serialized writer. Slow contacts do not block other ready contacts; pages within each contact remain ordered, but records from different contacts can interleave. Errors still fail the sync without silently skipping records
 - Transformations: camelCase to snake_case, remove links node
 
 ## Authentication
@@ -225,7 +225,7 @@ This tap:
 
 **Upgrading to 1.8.0:** Python 3.10 or later is required; upgrade the runtime before installing. If you cannot upgrade yet, remain on 1.7.0 until migration. The existing CI job uses Python 3.12.
 
-`email_activities` requests use one worker by default. Set `email_activities_workers` above `1` to opt in to concurrent first-page requests, which may improve throughput. The async client uses environment proxy settings but rejects redirects to protect the API token; configure the final API URL if using concurrency.
+`email_activities` requests use two async workers by default, fetching pages concurrently across contacts. Set `email_activities_workers` to `1` to use the sequential synchronous client. The async client uses environment proxy settings but rejects redirects to protect the API token; configure the final API URL if using concurrency.
 
 Both clients retry HTTP 409 conflicts on email activity GET requests three times
 after the initial attempt, with exponential backoff. Persistent conflicts still
@@ -265,7 +265,7 @@ fail the sync; they are not treated as empty activity results.
       }
     ```
     
-    Optional: `email_activities_workers` (default `1`, maximum `10`) is an integer setting for concurrent first-page prefetch requests for `email_activities`; `1` requests one contact at a time without async prefetching. Set it above `1` to enable concurrency. Only first pages are buffered ahead of processing, not entire contact histories. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
+    Optional: `email_activities_workers` (default `2`, maximum `10`) is an integer setting for concurrent page requests across contacts for `email_activities`; `1` requests one contact at a time with the synchronous client. Values above `1` enable concurrency. At most twice the worker count of contact chains are active, each buffering one page rather than an entire contact history. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
 
     Both HTTP clients honor `REQUESTS_CA_BUNDLE`, falling back to `CURL_CA_BUNDLE`, for a custom trusted CA bundle or certificate directory. TLS certificate and hostname verification remain enabled.
 
