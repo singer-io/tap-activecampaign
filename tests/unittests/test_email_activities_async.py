@@ -1,4 +1,6 @@
 import asyncio
+from copy import deepcopy
+import importlib
 import json
 import os
 import shutil
@@ -163,6 +165,199 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(
             EmailActivities._ids_from_contacts_page({'contacts': [{'id': 1}, {'id': '2'}]}, 0),
             [1, '2'])
+
+    def test_out_of_order_or_repeated_contact_ids_fail_before_checkpointing(self):
+        for ids in ([2, 1, 3], [1, 1, 2]):
+            for workers in (1, 2):
+                with self.subTest(ids=ids, workers=workers):
+                    with patch('singer.messages.write_record'), patch('singer.write_state'):
+                        with self.assertRaisesRegex(RuntimeError, 'strictly increasing'):
+                            EmailActivities(_client(FakeApi(ids))).sync_for_all_contacts(
+                                _catalog(), {}, START_DATE, workers=workers)
+
+    def test_interrupted_sync_resumes_at_completed_contact_and_next_run_scans_all(self):
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                api = FakeApi([1, 2, 3], emails_per_contact=101)
+                state = {}
+                snapshots = []
+                written = []
+                original_sync = api.get
+                original_async = api.get_async
+                checkpoint = threading.Event()
+
+                def write_state(value):
+                    snapshots.append((deepcopy(value), set(written)))
+                    if value.get('email_activities_progress', {}).get('last_completed_contact_id') == 2:
+                        checkpoint.set()
+
+                def fail_sync(path, params=None, **kwargs):
+                    if path == 'emailActivities' and params == 'offset=100&limit=100&filters[subscriberid]=3':
+                        raise RuntimeError('interrupted')
+                    return original_sync(path, params=params, **kwargs)
+
+                async def fail_async(path, params=None, **kwargs):
+                    if path == 'emailActivities' and params == 'offset=100&limit=100&filters[subscriberid]=3':
+                        await asyncio.wait_for(asyncio.to_thread(checkpoint.wait, 5), timeout=6)
+                        raise RuntimeError('interrupted')
+                    return await original_async(path, params=params, **kwargs)
+
+                api.get, api.get_async = fail_sync, fail_async
+                with patch('tap_activecampaign.streams.EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL', 2), \
+                        patch('singer.write_state', side_effect=write_state), \
+                        patch('singer.messages.write_record',
+                              side_effect=lambda s, r, **kw: written.append(int(r['id']))):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                        EmailActivities(_client(api)).sync_for_all_contacts(
+                            _catalog(), state, START_DATE, workers=workers)
+                    self.assertEqual(state['email_activities_progress'], {'last_completed_contact_id': 2})
+                    self.assertTrue(all(i in written for i in range(1000, 1101)))
+                    self.assertTrue(all(i in written for i in range(2000, 2101)))
+                    self.assertTrue(snapshots)
+                    checkpoint_records = next(records for snapshot, records in snapshots
+                                              if snapshot.get('email_activities_progress', {}).get(
+                                                  'last_completed_contact_id') == 2)
+                    self.assertTrue(set(range(1000, 1101)).issubset(checkpoint_records))
+                    self.assertTrue(set(range(2000, 2101)).issubset(checkpoint_records))
+
+                    resume = FakeApi([1, 2, 3], emails_per_contact=101)
+                    resumed_records = []
+                    with patch('singer.messages.write_record',
+                               side_effect=lambda s, r, **kw: resumed_records.append(int(r['id']))):
+                        total = EmailActivities(_client(resume)).sync_for_all_contacts(
+                            _catalog(), state, START_DATE, workers=workers)
+                    self.assertEqual(total, 101)
+                    self.assertEqual(resumed_records, list(range(3000, 3101)))
+                    self.assertIn('id_greater=2', next(p for path, p in resume.calls if path == 'contacts'))
+                    self.assertNotIn('email_activities_progress', state)
+                    self.assertNotIn('email_activities_progress', snapshots[-1][0])
+
+                    fresh = FakeApi([1, 2, 3])
+                    EmailActivities(_client(fresh)).sync_for_all_contacts(
+                        _catalog(), state, START_DATE, workers=workers)
+                    self.assertEqual(len(fresh.email_calls()), 3)
+
+    def test_async_checkpoint_does_not_pass_an_unfinished_contact(self):
+        async def run():
+            api = FakeApi([1, 2])
+            original_get = api.get_async
+            release = asyncio.Event()
+            second_written = asyncio.Event()
+            state = {}
+            states = []
+            loop = asyncio.get_running_loop()
+
+            async def delay_first(path, params=None, **kwargs):
+                if path == 'emailActivities' and params.endswith('subscriberid]=1'):
+                    await release.wait()
+                    raise RuntimeError('first contact failed')
+                return await original_get(path, params=params, **kwargs)
+
+            def write_record(_stream, record, **_kwargs):
+                if record['subscriberid'] == 2:
+                    loop.call_soon_threadsafe(second_written.set)
+
+            api.get_async = delay_first
+            with patch('tap_activecampaign.streams.EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL', 1), \
+                    patch('singer.messages.write_record', side_effect=write_record), \
+                    patch('singer.write_state', side_effect=lambda value: states.append(deepcopy(value))):
+                task = asyncio.create_task(EmailActivities(_client(api))._sync_all_contacts_async(
+                    _catalog(), state, START_DATE))
+                try:
+                    await asyncio.wait_for(second_written.wait(), timeout=5)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(states, [])
+                finally:
+                    release.set()
+                    with self.assertRaisesRegex(RuntimeError, 'first contact failed'):
+                        await asyncio.wait_for(task, timeout=5)
+            self.assertNotIn('email_activities_progress', state)
+
+        asyncio.run(run())
+
+    def test_async_checkpoint_window_is_bounded_behind_slow_contact(self):
+        async def run():
+            stream = EmailActivities(_client(FakeApi(range(1, 21))))
+            stream.workers = 2
+            release = asyncio.Event()
+            later_finished = asyncio.Event()
+            started = []
+            state = {}
+            checkpoints = []
+
+            async def process(_client, _semaphore, _writer, contact_id, *_args):
+                started.append(int(contact_id))
+                if int(contact_id) == 1:
+                    await release.wait()
+                elif len(started) == 4:
+                    later_finished.set()
+                return 0
+
+            with patch('tap_activecampaign.streams.EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL', 2), \
+                    patch.object(stream, '_sync_contact_async', side_effect=process), \
+                    patch('singer.write_state', side_effect=lambda value: checkpoints.append(
+                        value['email_activities_progress']['last_completed_contact_id'])):
+                task = asyncio.create_task(stream._sync_all_contacts_async(
+                    _catalog(), state, START_DATE))
+                try:
+                    await asyncio.wait_for(later_finished.wait(), timeout=5)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(started, [1, 2, 3, 4])
+                    self.assertNotIn('email_activities_progress', state)
+                finally:
+                    release.set()
+                    await asyncio.wait_for(task, timeout=5)
+                self.assertEqual(started, list(range(1, 21)))
+                self.assertEqual(checkpoints, list(range(2, 21, 2)))
+
+        asyncio.run(run())
+
+    def test_default_checkpoint_interval_writes_after_100_contacts(self):
+        api = FakeApi(range(1, 102), emails_per_contact=0, fail={101: RuntimeError('interrupted')})
+        state = {}
+        with patch('singer.write_state'), patch('singer.messages.write_record'):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                EmailActivities(_client(api)).sync_for_all_contacts(
+                    _catalog(), state, START_DATE, workers=1)
+        self.assertEqual(state['email_activities_progress'], {'last_completed_contact_id': 100})
+
+    def test_tap_resumes_from_checkpoint_without_checkpoint_configuration(self):
+        state = {}
+        config = {'start_date': START_DATE, 'email_activities_workers': 1}
+        api = FakeApi(range(1, 102), emails_per_contact=0, fail={101: RuntimeError('interrupted')})
+        with patch('singer.write_state'), patch('singer.messages.write_record'):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                sync_tap(_client(api), config, _catalog(), state)
+            self.assertEqual(state['currently_syncing'], 'email_activities')
+            self.assertEqual(state['email_activities_progress'], {'last_completed_contact_id': 100})
+
+            resume = FakeApi(range(1, 102), emails_per_contact=0)
+            sync_tap(_client(resume), config, _catalog(), state)
+            self.assertEqual(len(resume.email_calls()), 1)
+            self.assertTrue(resume.email_calls()[0].endswith('subscriberid]=101'))
+            self.assertNotIn('email_activities_progress', state)
+            self.assertNotIn('currently_syncing', state)
+
+    def test_malformed_checkpoint_fails_before_output_or_requests(self):
+        for progress in (None, {}, {'last_completed_contact_id': 0},
+                         {'last_completed_contact_id': True}, {'last_completed_contact_id': '2'}):
+            with self.subTest(progress=progress):
+                client = _client(FakeApi([1]))
+                with patch('singer.write_schema') as schema:
+                    with self.assertRaisesRegex(ValueError, 'Invalid email_activities checkpoint'):
+                        EmailActivities(client).sync_for_all_contacts(
+                            _catalog(), {'email_activities_progress': progress}, START_DATE)
+                schema.assert_not_called()
+                client.get.assert_not_called()
+                client.async_client.assert_not_called()
+
+    def test_invalid_state_is_rejected_before_sync_emits_state(self):
+        state = {'currently_syncing': 'email_activities',
+                 'email_activities_progress': {'last_completed_contact_id': '2'}}
+        with patch('singer.write_state') as write_state:
+            with self.assertRaisesRegex(ValueError, 'Invalid email_activities checkpoint'):
+                sync_tap(MagicMock(), {}, _catalog(), state)
+        write_state.assert_not_called()
 
     def test_same_records_as_one_worker(self):
         ids = range(1, 251)
@@ -398,12 +593,53 @@ class TestAsyncContactRequests(unittest.TestCase):
         client = MagicMock()
         catalog = _catalog()
         state = {}
-        with patch('tap_activecampaign.sync.EmailActivities') as stream, patch('singer.write_state'):
+        with patch.object(importlib.import_module('tap_activecampaign.sync'), 'EmailActivities') as stream, \
+                patch('singer.write_state'):
             sync_tap(client, {'start_date': START_DATE, 'email_activities_workers': '3'}, catalog, state)
         stream.assert_called_once_with(client)
         stream.return_value.sync_for_all_contacts.assert_called_once_with(
             catalog, state, START_DATE, workers='3')
         self.assertNotIn('currently_syncing', state)
+
+    def test_resumed_email_activities_runs_before_other_streams(self):
+        sync_module = importlib.import_module('tap_activecampaign.sync')
+        catalog = MagicMock()
+        catalog.get_selected_streams.return_value = [
+            MagicMock(stream='contacts'), MagicMock(stream='email_activities')]
+        state = {'currently_syncing': 'email_activities',
+                 'email_activities_progress': {'last_completed_contact_id': 100}}
+        order = []
+
+        def resume(*_args, **kwargs):
+            self.assertNotIn('checkpointing', kwargs)
+            self.assertEqual(state['email_activities_progress']['last_completed_contact_id'], 100)
+            order.append('email_activities')
+            del state['email_activities_progress']
+            return 0
+
+        other = MagicMock()
+        other.sync.side_effect = lambda **_kwargs: order.append('contacts') or 0
+        email = MagicMock()
+        email.sync_for_all_contacts.side_effect = resume
+        with patch.object(sync_module, 'EmailActivities', return_value=email), \
+                patch.dict(sync_module.STREAMS, {'contacts': lambda _client: other}), \
+                patch('singer.write_state'):
+            sync_module.sync(MagicMock(), {'start_date': START_DATE}, catalog, state)
+        self.assertEqual(order, ['email_activities', 'contacts'])
+        email.sync_for_all_contacts.assert_called_once()
+
+    def test_stale_checkpoint_is_discarded(self):
+        sync_module = importlib.import_module('tap_activecampaign.sync')
+        for currently, selected in ((None, ['email_activities']), ('email_activities', [])):
+            with self.subTest(currently=currently, selected=selected):
+                catalog = MagicMock()
+                catalog.get_selected_streams.return_value = [MagicMock(stream=s) for s in selected]
+                state = {'currently_syncing': currently,
+                         'email_activities_progress': {'last_completed_contact_id': 100}}
+                email = MagicMock()
+                with patch.object(sync_module, 'EmailActivities', return_value=email), patch('singer.write_state'):
+                    sync_module.sync(MagicMock(), {'start_date': START_DATE}, catalog, state)
+                self.assertNotIn('email_activities_progress', state)
 
     def test_contact_with_more_than_one_page_is_paged_in_order(self):
         api = FakeApi([1, 2, 3], emails_per_contact=230)

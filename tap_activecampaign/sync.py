@@ -1,7 +1,7 @@
 
 import singer
 
-from tap_activecampaign.streams import STREAMS, SUB_STREAMS, EmailActivities
+from tap_activecampaign.streams import STREAMS, SUB_STREAMS, EMAIL_ACTIVITIES_PROGRESS, EmailActivities
 
 LOGGER = singer.get_logger()
 
@@ -29,8 +29,31 @@ def sync(client, config, catalog, state):
         selected_streams.append(stream.stream)
     LOGGER.info('selected_streams: {}'.format(selected_streams))
 
+    if 'email_activities' in selected_streams or EMAIL_ACTIVITIES_PROGRESS in state:
+        EmailActivities._checkpoint_id(state)
+
+    if EMAIL_ACTIVITIES_PROGRESS in state and (
+            last_stream != 'email_activities' or 'email_activities' not in selected_streams):
+        LOGGER.warning('Discarding stale email_activities checkpoint; the next sync will scan all contacts')
+        del state[EMAIL_ACTIVITIES_PROGRESS]
+        singer.write_state(state)
+
     if not selected_streams or selected_streams == []:
         return
+
+    def sync_email_activities():
+        LOGGER.info('START Syncing: email_activities')
+        update_currently_syncing(state, 'email_activities')
+        total_records = EmailActivities(client).sync_for_all_contacts(
+            catalog, state, start_date, workers=config.get('email_activities_workers'))
+        update_currently_syncing(state, None)
+        LOGGER.info('FINISHED Syncing: email_activities, total_records: {}'.format(total_records))
+
+    resume_email_activities = (
+        last_stream == 'email_activities'
+        and EMAIL_ACTIVITIES_PROGRESS in state and 'email_activities' in selected_streams)
+    if resume_email_activities:
+        sync_email_activities()
 
     # Loop through endpoints in selected_streams
     for stream_name in selected_streams:
@@ -58,10 +81,5 @@ def sync(client, config, catalog, state):
             total_records))
 
     # email_activities is not synced by its parent stream: every contact is requested on each sync
-    if 'email_activities' in selected_streams:
-        LOGGER.info('START Syncing: email_activities')
-        update_currently_syncing(state, 'email_activities')
-        total_records = EmailActivities(client).sync_for_all_contacts(
-            catalog, state, start_date, workers=config.get('email_activities_workers'))
-        update_currently_syncing(state, None)
-        LOGGER.info('FINISHED Syncing: email_activities, total_records: {}'.format(total_records))
+    if 'email_activities' in selected_streams and not resume_email_activities:
+        sync_email_activities()

@@ -1,6 +1,7 @@
 # Changelog
 
 ## 1.8.0
+  * Add automatic contact-level checkpoints for interrupted email_activities syncs. Resume requires a destination that persists acknowledged state and preserves full-table records across restarts; successful syncs still scan all contacts.
   * Retry HTTP 409 conflicts on email activity GET requests up to three times after the initial attempt, with exponential backoff, in both clients. Persistent conflicts still fail the sync.
   * Retry async request timeouts on Python 3.10, matching the behavior on newer Python versions.
   * Upgrade note: this release requires Python 3.10 or later (aiohttp 3.14.5 and the `anext()` builtin require it). Upgrade your runtime before installing; deployments on older Python versions must stay on the 1.7.0 release until migrated. CI uses Python 3.12.

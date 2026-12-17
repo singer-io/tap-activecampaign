@@ -218,8 +218,46 @@ This tap:
 - Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). With multiple workers, all activity pages use the async client, with up to `email_activities_workers` concurrent API requests. At most twice that many contact chains are active, each holding one fetched page. Each contact's next page is fetched only after its current page is processed by the single serialized writer. Slow contacts do not block other ready contacts; pages within each contact remain ordered, but records from different contacts can interleave. Errors still fail the sync without silently skipping records
 - Transformations: camelCase to snake_case, remove links node
 
-## Authentication
+The tap automatically enables contact-level recovery for an interrupted sync.
+It emits a Singer state checkpoint after each 100 consecutively completed
+contacts. On restart with the last acknowledged state,
+it resumes after that contact, replaying any later or partially processed contacts.
+Async completion gaps are bounded, so a slow contact can temporarily limit
+prefetching. Once the scan succeeds, the checkpoint is cleared; the next sync
+scans all contacts again. Checkpoints do not make a successful scan faster.
 
+The destination must durably persist and return acknowledged Singer state,
+preserve previously loaded full-table records across an interrupted run and its
+restart, and handle replayed records. A destination that truncates or replaces the full table
+on restart could otherwise lose records. Source changes during a scan are not a
+snapshot; the next full scan revisits all contacts.
+
+## Local email activity seed and benchmark
+
+From the repository root, with the tap's dependencies installed:
+
+```powershell
+python -m scripts.seed_email_activities --contacts 20 --activities-per-contact 230 --workers 1 2 4 --latency 0.3
+```
+
+This seeds a temporary, loopback-only fake API with synthetic contacts and email
+activities (230 per contact exercises three pages). It does not read account
+credentials, change an ActiveCampaign account, or send emails. No external API
+URL is accepted. Data is generated per page and discarded when the script exits.
+
+The script runs the real tap clients and stream, always includes a one-worker
+baseline, retains the shared 5 requests/second limiter, and fails if record
+contents, unique IDs, counts, or API request counts differ. Results are printed
+as JSON. Set activities to `200` to exercise the empty terminating page, or `0`
+for contacts without history. A temporary loopback HTTP exception is scoped to
+this harness; normal tap HTTPS validation is unchanged.
+
+These are synthetic performance measurements, not real-account verification.
+Output comparison retains record contents in memory, so start with small seeds.
+Short runs can report averages above 5 requests/second because the existing
+limiter allows an initial burst; use larger seeds for meaningful throughput.
+
+## Authentication
 
 ## Quick Start
 
