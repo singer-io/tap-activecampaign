@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.8.0
+  * Add automatic contact-level checkpoints for interrupted email_activities syncs. Resume requires a destination that persists acknowledged state and preserves full-table records across restarts; successful syncs still scan all contacts.
+  * Retry HTTP 409 conflicts on email activity GET requests up to three times after the initial attempt, with exponential backoff, in both clients. Persistent conflicts still fail the sync.
+  * Retry async request timeouts on Python 3.10, matching the behavior on newer Python versions.
+  * Upgrade note: this release requires Python 3.10 or later (aiohttp 3.14.5 and the `anext()` builtin require it). Upgrade your runtime before installing; deployments on older Python versions must stay on the 1.7.0 release until migrated. CI uses Python 3.12.
+  * Honor `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` in the async client, matching the synchronous client's custom CA settings while retaining TLS verification.
+  * Add concurrent page requests across contacts for email_activities with asyncio and aiohttp (`email_activities_workers`, default 2; set `1` to use the sequential synchronous client), and share the 5 requests/second limit between both clients. Every contact is still requested on every sync [#65](https://github.com/singer-io/tap-activecampaign/pull/65)
+  * Fetch all pages asynchronously across contacts while preserving sequential pagination within each contact and a single serialized writer. Records from different contacts can interleave when concurrency is enabled; errors still fail the sync.
+  * Async requests use environment proxy settings and reject HTTP redirects to prevent forwarding the API token. If your deployment requires redirects, configure the final API URL or set `email_activities_workers` to `1` for the sequential client.
+  * Declare `yarl` as a direct dependency and reject invalid contact IDs before building email activity requests.
+  * Bound async fetching to at most twice the worker count of active contact chains, each holding one fetched page and waiting for it to be processed before fetching the next.
+  * Recheck the shared rate limit after waiting so delayed async requests cannot resume in an over-limit burst after synchronous page fetching.
+  * Reject redirects in the async client so the Api-Token header is not forwarded to a different origin, and omit response content from invalid-JSON logs.
+  * Report invalid email_activities_workers values with an explicit configuration error.
+
 ## 1.7.0
   * Sync email_activities per contact using `filters[subscriberid]`, requesting every contact on each sync, so that all email history is returned [#58](https://github.com/singer-io/tap-activecampaign/pull/58)
   * Re-read the activities stream without the `after` filter when offset paging returns duplicate rows, which means records were skipped [#59](https://github.com/singer-io/tap-activecampaign/pull/59)
