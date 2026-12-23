@@ -218,19 +218,8 @@ This tap:
 - Parent stream: contacts (all contacts are requested on every sync, regardless of the contacts bookmark; does not require contacts to be selected). With multiple workers, all activity pages use the async client, with up to `email_activities_workers` concurrent API requests. At most twice that many contact chains are active, each holding one fetched page. Each contact's next page is fetched only after its current page is processed by the single serialized writer. Slow contacts do not block other ready contacts; pages within each contact remain ordered, but records from different contacts can interleave. Errors still fail the sync without silently skipping records
 - Transformations: camelCase to snake_case, remove links node
 
-The tap automatically enables contact-level recovery for an interrupted sync.
-It emits a Singer state checkpoint after each 100 consecutively completed
-contacts. On restart with the last acknowledged state,
-it resumes after that contact, replaying any later or partially processed contacts.
-Async completion gaps are bounded, so a slow contact can temporarily limit
-prefetching. Once the scan succeeds, the checkpoint is cleared; the next sync
-scans all contacts again. Checkpoints do not make a successful scan faster.
-
-The destination must durably persist and return acknowledged Singer state,
-preserve previously loaded full-table records across an interrupted run and its
-restart, and handle replayed records. A destination that truncates or replaces the full table
-on restart could otherwise lose records. Source changes during a scan are not a
-snapshot; the next full scan revisits all contacts.
+An interrupted email activities sync restarts from the first contact. Source
+changes during a scan are not a snapshot; the next full scan revisits all contacts.
 
 ## Local email activity seed and benchmark
 

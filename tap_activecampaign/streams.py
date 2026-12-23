@@ -1,5 +1,4 @@
 import asyncio
-from collections import deque
 from copy import copy
 import singer
 from singer import metrics, metadata, Transformer, utils
@@ -18,8 +17,6 @@ DEFAULT_WORKERS = 2
 # Upper bound on concurrent email_activities requests (and on the aiohttp connection pool).
 MAX_WORKERS = 10
 CONTACTS_PAGE_SIZE = 100
-EMAIL_ACTIVITIES_PROGRESS = 'email_activities_progress'
-EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL = 100
 # streams: API URL endpoints to be called
 # properties:
 #   <root node>: Plural stream name for the endpoint
@@ -1172,46 +1169,11 @@ class EmailActivities(ActiveCampaign):
                 LOGGER.critical(message)
                 raise ValueError(message) from err
             self.workers = max(1, min(worker_count, MAX_WORKERS))
-        last_id = self._checkpoint_id(state)
-        if last_id:
-            LOGGER.info('Resuming email_activities after completed contact %s', last_id)
         self.write_schema(catalog, self.stream_name)
         if self.workers <= 1:
-            total = 0
-            completed = 0
-            for contact_id in self._contact_ids(last_id):
-                total += self._sync_contact(catalog, state, start_date, contact_id, self.client)
-                completed += 1
-                if completed % EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL == 0:
-                    self._write_checkpoint(state, contact_id)
-        else:
-            total = asyncio.run(self._sync_all_contacts_async(
-                catalog, state, start_date, last_id=last_id))
-        if EMAIL_ACTIVITIES_PROGRESS in state:
-            del state[EMAIL_ACTIVITIES_PROGRESS]
-            LOGGER.info('Clearing completed email_activities checkpoint')
-            singer.write_state(state)
-        return total
-
-    @staticmethod
-    def _checkpoint_id(state):
-        if not isinstance(state, dict) or ('bookmarks' in state and not isinstance(state['bookmarks'], dict)):
-            raise ValueError('Invalid Singer state for email_activities checkpoint')
-        if EMAIL_ACTIVITIES_PROGRESS not in state:
-            return 0
-        progress = state[EMAIL_ACTIVITIES_PROGRESS]
-        if not isinstance(progress, dict) or set(progress) != {'last_completed_contact_id'}:
-            raise ValueError('Invalid email_activities checkpoint')
-        contact_id = progress['last_completed_contact_id']
-        if isinstance(contact_id, bool) or not isinstance(contact_id, int) or contact_id < 1:
-            raise ValueError('Invalid email_activities checkpoint contact ID')
-        return contact_id
-
-    @staticmethod
-    def _write_checkpoint(state, contact_id):
-        state[EMAIL_ACTIVITIES_PROGRESS] = {'last_completed_contact_id': int(contact_id)}
-        LOGGER.info('Checkpointing email_activities after completed contact %s', contact_id)
-        singer.write_state(state)
+            return sum(self._sync_contact(catalog, state, start_date, contact_id, self.client)
+                       for contact_id in self._contact_ids())
+        return asyncio.run(self._sync_all_contacts_async(catalog, state, start_date))
 
     def _sync_contact(self, catalog, state, start_date, contact_id, client):
         real_client = self.client
@@ -1257,7 +1219,8 @@ class EmailActivities(ActiveCampaign):
             previous_id = int(contact_id)
         return contact_ids
 
-    def _contact_ids(self, last_id=0):
+    def _contact_ids(self):
+        last_id = 0
         has_more = True
         while has_more:
             data = self.client.get(path='contacts', params=self._contacts_params(last_id), endpoint='contacts')
@@ -1267,7 +1230,8 @@ class EmailActivities(ActiveCampaign):
             if has_more:
                 last_id = int(contact_ids[-1])
 
-    async def _contact_ids_async(self, client, semaphore, last_id=0):
+    async def _contact_ids_async(self, client, semaphore):
+        last_id = 0
         has_more = True
         while has_more:
             async with semaphore:
@@ -1319,7 +1283,7 @@ class EmailActivities(ActiveCampaign):
             del data, processing
         return endpoint_total
 
-    async def _sync_all_contacts_async(self, catalog, state, start_date, last_id=0):
+    async def _sync_all_contacts_async(self, catalog, state, start_date):
         """
         Run at most `workers * 2` contact chains, each holding only one fetched page.
         At most `workers` API requests run concurrently, and one page is written at a time.
@@ -1329,16 +1293,13 @@ class EmailActivities(ActiveCampaign):
         async with self.client.async_client(self.workers) as client:
             semaphore = asyncio.Semaphore(self.workers)
             writer_lock = asyncio.Lock()
-            contact_ids = self._contact_ids_async(client, semaphore, last_id)
+            contact_ids = self._contact_ids_async(client, semaphore)
             pending = {}  # task -> contact_id
-            window = deque()
-            completed = 0
             contacts_error = None
 
             async def fill():
                 nonlocal contacts_error
-                while (contacts_error is None and len(pending) < self.workers * 2
-                       and len(window) < max(EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL, self.workers * 2)):
+                while contacts_error is None and len(pending) < self.workers * 2:
                     try:
                         contact_id = await anext(contact_ids)
                     except StopAsyncIteration:
@@ -1349,25 +1310,15 @@ class EmailActivities(ActiveCampaign):
                         return
                     task = asyncio.create_task(self._sync_contact_async(
                         client, semaphore, writer_lock, contact_id, catalog, state, start_date))
-                    entry = [contact_id, False]
-                    pending[task] = entry
-                    window.append(entry)
+                    pending[task] = contact_id
 
             try:
                 await fill()
                 while pending:
                     await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                     item = next(task for task in pending if task.done())
-                    entry = pending.pop(item)
+                    pending.pop(item)
                     total += await item
-                    entry[1] = True
-                    while window and window[0][1]:
-                        checkpoint_id = window.popleft()[0]
-                        completed += 1
-                        if completed == EMAIL_ACTIVITIES_CHECKPOINT_INTERVAL:
-                            async with writer_lock:
-                                self._write_checkpoint(state, checkpoint_id)
-                            completed = 0
                     del item
                     await fill()
                 if contacts_error is not None:
