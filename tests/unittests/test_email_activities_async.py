@@ -146,6 +146,9 @@ def _run(api, workers=None):
 
 class TestAsyncContactRequests(unittest.TestCase):
 
+    def test_default_worker_count_is_four(self):
+        self.assertEqual(EmailActivities(_client(FakeApi([]))).workers, 4)
+
     def test_invalid_contact_ids_fail_before_any_activity_request(self):
         invalid_ids = ('1&filters[x]=y', ' 1', '-1', '1.5', '١', '', None, True, 0)
         for workers in (1, 4):
@@ -227,7 +230,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(total_4, total_1)
         self.assertEqual(total_4, 500)
 
-    def test_default_uses_two_async_workers_and_one_worker_remains_sequential(self):
+    def test_default_uses_four_async_workers_and_one_worker_remains_sequential(self):
         for workers in (None, '', 1):
             with self.subTest(workers=workers):
                 api = FakeApi(range(1, 21))
@@ -240,7 +243,7 @@ class TestAsyncContactRequests(unittest.TestCase):
                     client.async_client.assert_not_called()
                     self.assertEqual(len(api.sync_calls), len(api.calls))
                 else:
-                    client.async_client.assert_called_once_with(2)
+                    client.async_client.assert_called_once_with(4)
                     self.assertEqual(api.sync_calls, [])
 
     def test_all_activity_pages_use_the_async_client(self):
