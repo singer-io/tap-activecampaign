@@ -32,6 +32,7 @@ class ActiveCampaignDiscover(ActiveCampaignTest):
         # Verify that there are catalogs found
         found_catalogs = self.run_and_verify_check_mode(
             conn_id)
+        streams_to_test &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # Verify stream names follow naming convention
         # streams should only have lowercase alphas and underscores

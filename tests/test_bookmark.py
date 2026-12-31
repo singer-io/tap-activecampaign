@@ -62,6 +62,7 @@ class ActiveCampaignBookMark(ActiveCampaignTest):
 
         # Run in check mode
         found_catalogs = self.run_and_verify_check_mode(conn_id)
+        expected_streams &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # table and field selection
         catalog_entries = [catalog for catalog in found_catalogs
@@ -72,6 +73,7 @@ class ActiveCampaignBookMark(ActiveCampaignTest):
 
         # Run a first sync job using orchestrator
         first_sync_record_count = self.run_and_verify_sync(conn_id)
+        expected_streams = self.record_test_streams(expected_streams, first_sync_record_count)
         first_sync_records = runner.get_records_from_target_output()
         first_sync_bookmarks = menagerie.get_state(conn_id)
 

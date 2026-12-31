@@ -16,6 +16,9 @@ class ActiveCampaignBadRequestError(ActiveCampaignError):
     """HTTP 400 - Bad Request."""
     pass
 
+class EmailActivitiesConflictError(ActiveCampaignError):
+    """HTTP 409 on an email activities GET request."""
+
 class ActiveCampaignUnauthorizedError(ActiveCampaignError):
     """HTTP 401 - Unauthorized."""
     pass

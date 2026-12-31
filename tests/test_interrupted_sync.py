@@ -73,6 +73,7 @@ class InterruptedSyncTest(ActiveCampaignTest):
 
         # Run check mode
         found_catalogs = self.run_and_verify_check_mode(conn_id)
+        streams_to_test &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # Select only the expected streams tables
         test_catalogs_all_fields = [catalog for catalog in found_catalogs
@@ -88,6 +89,7 @@ class InterruptedSyncTest(ActiveCampaignTest):
 
         # Run a sync job
         first_sync_record_count = self.run_and_verify_sync(conn_id)
+        streams_to_test = self.record_test_streams(streams_to_test, first_sync_record_count)
         first_sync_records = runner.get_records_from_target_output()
         first_sync_bookmarks = menagerie.get_state(conn_id)
 

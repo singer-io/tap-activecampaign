@@ -29,6 +29,11 @@ def sync(client, config, catalog, state):
         selected_streams.append(stream.stream)
     LOGGER.info('selected_streams: {}'.format(selected_streams))
 
+    if 'email_activities_progress' in state:
+        LOGGER.warning('Discarding obsolete email_activities checkpoint; the next sync will scan all contacts')
+        del state['email_activities_progress']
+        singer.write_state(state)
+
     if not selected_streams or selected_streams == []:
         return
 
@@ -61,6 +66,7 @@ def sync(client, config, catalog, state):
     if 'email_activities' in selected_streams:
         LOGGER.info('START Syncing: email_activities')
         update_currently_syncing(state, 'email_activities')
-        total_records = EmailActivities(client).sync_for_all_contacts(catalog, state, start_date)
+        total_records = EmailActivities(client).sync_for_all_contacts(
+            catalog, state, start_date, workers=config.get('email_activities_workers'))
         update_currently_syncing(state, None)
         LOGGER.info('FINISHED Syncing: email_activities, total_records: {}'.format(total_records))

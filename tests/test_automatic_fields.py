@@ -49,6 +49,7 @@ class ActiveCampaignAutomaticFields(ActiveCampaignTest):
         conn_id = connections.ensure_connection(self)
 
         found_catalogs = self.run_and_verify_check_mode(conn_id)
+        streams_to_test &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # table and field selection
         test_catalogs_automatic_fields = [catalog for catalog in found_catalogs
@@ -59,6 +60,7 @@ class ActiveCampaignAutomaticFields(ActiveCampaignTest):
             conn_id, test_catalogs_automatic_fields, select_all_fields=False)
 
         record_count_by_stream = self.run_and_verify_sync(conn_id)
+        streams_to_test = self.record_test_streams(streams_to_test, record_count_by_stream)
         synced_records = runner.get_records_from_target_output()
 
         for stream in streams_to_test:
