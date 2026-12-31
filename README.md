@@ -252,7 +252,7 @@ limiter allows an initial burst; use larger seeds for meaningful throughput.
 
 **Upgrading to 1.8.0:** Python 3.10 or later is required; upgrade the runtime before installing. If you cannot upgrade yet, remain on 1.7.0 until migration. The existing CI job uses Python 3.12.
 
-`email_activities` requests use four async workers by default, fetching pages concurrently across contacts. Set `email_activities_workers` to `1` to use the sequential synchronous client. The async client uses environment proxy settings but rejects redirects to protect the API token; configure the final API URL if using concurrency.
+`email_activities` requests use two async workers by default, fetching pages concurrently across contacts. Set `email_activities_workers` to `1` to use the sequential synchronous client. The async client uses environment proxy settings but rejects redirects to protect the API token; configure the final API URL if using concurrency.
 
 Both clients retry HTTP 409 conflicts on email activity GET requests three times
 after the initial attempt, with exponential backoff. Persistent conflicts still
@@ -292,7 +292,7 @@ fail the sync; they are not treated as empty activity results.
       }
     ```
     
-    Optional: `email_activities_workers` (default `4`, maximum `10`) is an integer setting for concurrent page requests across contacts for `email_activities`; `1` requests one contact at a time with the synchronous client. Values above `1` enable concurrency. At most twice the worker count of contact chains are active, each buffering one page rather than an entire contact history. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
+    Optional: `email_activities_workers` (default `2`, maximum `10`) is an integer setting for concurrent page requests across contacts for `email_activities`; `1` requests one contact at a time with the synchronous client. Values above `1` enable concurrency. At most twice the worker count of contact chains are active, each buffering one page rather than an entire contact history. Every contact is still requested on every sync, and both clients share ActiveCampaign's limit of 5 requests per second.
 
     Both HTTP clients honor `REQUESTS_CA_BUNDLE`, falling back to `CURL_CA_BUNDLE`, for a custom trusted CA bundle or certificate directory. TLS certificate and hostname verification remain enabled.
 

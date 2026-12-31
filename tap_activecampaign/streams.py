@@ -13,7 +13,7 @@ from tap_activecampaign.exceptions import (
 
 LOGGER = singer.get_logger()
 
-DEFAULT_WORKERS = 4
+DEFAULT_WORKERS = 2
 # Upper bound on concurrent email_activities requests (and on the aiohttp connection pool).
 MAX_WORKERS = 10
 CONTACTS_PAGE_SIZE = 100
@@ -1165,7 +1165,7 @@ class EmailActivities(ActiveCampaign):
                     raise ValueError
                 worker_count = int(workers)
             except ValueError as err:
-                message = 'email_activities_workers must be an integer (default 4, maximum 10; use 1 for sequential requests)'
+                message = 'email_activities_workers must be an integer (default 2, maximum 10; use 1 for sequential requests)'
                 LOGGER.critical(message)
                 raise ValueError(message) from err
             self.workers = max(1, min(worker_count, MAX_WORKERS))
