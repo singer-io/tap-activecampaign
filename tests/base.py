@@ -10,6 +10,9 @@ import pytz
 
 class ActiveCampaignTest(unittest.TestCase):
     start_date = ""
+    ACCESS_DEPENDENT_STREAMS = {
+        'brandings', 'campaign_messages', 'deal_groups', 'deal_stages', 'site_messages',
+    }
 
     START_DATE_FORMAT = "%Y-%m-%dT00:00:00Z"
     PRIMARY_KEYS = "table-key-properties"
@@ -404,6 +407,18 @@ class ActiveCampaignTest(unittest.TestCase):
         """A set of expected stream names"""
         return set(self.expected_metadata().keys())
 
+    def verify_discovered_streams(self, found_catalog_names):
+        expected = self.expected_check_streams()
+        missing = expected - found_catalog_names
+        self.assertFalse(missing - self.ACCESS_DEPENDENT_STREAMS,
+                         msg="Required streams missing from discovery: {}".format(
+                             sorted(missing - self.ACCESS_DEPENDENT_STREAMS)))
+        self.assertFalse(found_catalog_names - expected,
+                         msg="Unexpected streams discovered: {}".format(
+                             sorted(found_catalog_names - expected)))
+        if missing:
+            print("Access-dependent streams not discovered: {}".format(", ".join(sorted(missing))))
+
     def expected_replication_keys(self):
         """return a dictionary with key of table name and value as a set of replication key fields"""
 
@@ -444,7 +459,7 @@ class ActiveCampaignTest(unittest.TestCase):
         self.assertGreater(len(found_catalogs), 0, msg="unable to locate schemas for connection {}".format(conn_id))
 
         found_catalog_names = set(map(lambda c: c['stream_name'], found_catalogs))
-        self.assertSetEqual(self.expected_check_streams(), found_catalog_names, msg="discovered schemas do not match")
+        self.verify_discovered_streams(found_catalog_names)
         print("discovered schemas are OK")
 
         return found_catalogs

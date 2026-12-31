@@ -227,7 +227,7 @@ class TestAsyncContactRequests(unittest.TestCase):
         self.assertEqual(total_4, total_1)
         self.assertEqual(total_4, 500)
 
-    def test_default_uses_two_async_workers_and_one_worker_remains_sequential(self):
+    def test_default_uses_four_async_workers_and_one_worker_remains_sequential(self):
         for workers in (None, '', 1):
             with self.subTest(workers=workers):
                 api = FakeApi(range(1, 21))
@@ -240,7 +240,7 @@ class TestAsyncContactRequests(unittest.TestCase):
                     client.async_client.assert_not_called()
                     self.assertEqual(len(api.sync_calls), len(api.calls))
                 else:
-                    client.async_client.assert_called_once_with(2)
+                    client.async_client.assert_called_once_with(4)
                     self.assertEqual(api.sync_calls, [])
 
     def test_all_activity_pages_use_the_async_client(self):

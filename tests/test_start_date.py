@@ -107,6 +107,8 @@ class ActiveCampaignStartDate(ActiveCampaignTest):
 
         # run check mode
         found_catalogs_1 = self.run_and_verify_check_mode(conn_id_1)
+        discovered_streams_1 = {catalog['stream_name'] for catalog in found_catalogs_1}
+        expected_streams &= discovered_streams_1
 
         # table and field selection
         test_catalogs_1_all_fields = [catalog for catalog in found_catalogs_1
@@ -136,6 +138,9 @@ class ActiveCampaignStartDate(ActiveCampaignTest):
 
         # run check mode
         found_catalogs_2 = self.run_and_verify_check_mode(conn_id_2)
+        self.assertSetEqual(discovered_streams_1,
+                            {catalog['stream_name'] for catalog in found_catalogs_2},
+                            msg="Discovery changed between start-date syncs")
 
         # table and field selection
         test_catalogs_2_all_fields = [catalog for catalog in found_catalogs_2

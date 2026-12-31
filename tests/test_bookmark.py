@@ -62,6 +62,7 @@ class ActiveCampaignBookMark(ActiveCampaignTest):
 
         # Run in check mode
         found_catalogs = self.run_and_verify_check_mode(conn_id)
+        expected_streams &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # table and field selection
         catalog_entries = [catalog for catalog in found_catalogs

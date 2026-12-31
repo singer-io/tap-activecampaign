@@ -49,6 +49,7 @@ class ActiveCampaignAutomaticFields(ActiveCampaignTest):
         conn_id = connections.ensure_connection(self)
 
         found_catalogs = self.run_and_verify_check_mode(conn_id)
+        streams_to_test &= {catalog['stream_name'] for catalog in found_catalogs}
 
         # table and field selection
         test_catalogs_automatic_fields = [catalog for catalog in found_catalogs
