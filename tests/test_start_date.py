@@ -118,6 +118,7 @@ class ActiveCampaignStartDate(ActiveCampaignTest):
 
         # run initial sync
         record_count_by_stream_1 = self.run_and_verify_sync(conn_id_1)
+        expected_streams = self.record_test_streams(expected_streams, record_count_by_stream_1)
         synced_records_1 = runner.get_records_from_target_output()
 
         ##########################################################################

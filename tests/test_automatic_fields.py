@@ -60,6 +60,7 @@ class ActiveCampaignAutomaticFields(ActiveCampaignTest):
             conn_id, test_catalogs_automatic_fields, select_all_fields=False)
 
         record_count_by_stream = self.run_and_verify_sync(conn_id)
+        streams_to_test = self.record_test_streams(streams_to_test, record_count_by_stream)
         synced_records = runner.get_records_from_target_output()
 
         for stream in streams_to_test:

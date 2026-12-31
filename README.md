@@ -375,6 +375,13 @@ fail the sync; they are not treated as empty activity results.
     ```
 
 6. Test the Tap
+
+    Record-dependent integration checks for `scores` and `account_custom_fields`
+    report a skip when the first sync emits no records. Seed these streams in
+    the CI account to exercise their field, bookmark, and replication checks.
+    Discovery still validates their schemas, and other missing record fixtures
+    remain test failures. An unchanged start-date bookmark on an empty stream
+    is not evidence of a bookmark formatting defect.
     
     While developing the activecampaign tap, the following utilities were run in accordance with Singer.io best practices:
     Pylint to improve [code quality](https://github.com/singer-io/getting-started/blob/master/docs/BEST_PRACTICES.md#code-quality):

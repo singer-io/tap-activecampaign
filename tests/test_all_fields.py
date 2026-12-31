@@ -78,7 +78,8 @@ class ActiveCampaignAllFields(ActiveCampaignTest):
             stream_to_all_catalog_fields[stream_name] = set(
                 fields_from_field_level_md)
 
-        self.run_and_verify_sync(conn_id)
+        record_counts = self.run_and_verify_sync(conn_id)
+        expected_streams = self.record_test_streams(expected_streams, record_counts)
 
         synced_records = runner.get_records_from_target_output()
 

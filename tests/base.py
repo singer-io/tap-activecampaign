@@ -13,6 +13,7 @@ class ActiveCampaignTest(unittest.TestCase):
     ACCESS_DEPENDENT_STREAMS = {
         'brandings', 'campaign_messages', 'deal_groups', 'deal_stages', 'site_messages',
     }
+    OPTIONAL_RECORD_FIXTURES = {'scores', 'account_custom_fields'}
 
     START_DATE_FORMAT = "%Y-%m-%dT00:00:00Z"
     PRIMARY_KEYS = "table-key-properties"
@@ -406,6 +407,16 @@ class ActiveCampaignTest(unittest.TestCase):
     def expected_check_streams(self):
         """A set of expected stream names"""
         return set(self.expected_metadata().keys())
+
+    def record_test_streams(self, streams, record_counts):
+        missing_fixtures = {
+            stream for stream in streams & self.OPTIONAL_RECORD_FIXTURES
+            if record_counts.get(stream, 0) == 0
+        }
+        for stream in sorted(missing_fixtures):
+            with self.subTest(stream=stream):
+                self.skipTest("No records for optional fixture '{}'; seed the CI account to test it".format(stream))
+        return streams - missing_fixtures
 
     def verify_discovered_streams(self, found_catalog_names):
         expected = self.expected_check_streams()

@@ -39,3 +39,23 @@ class TestTapTesterDiscoveryExpectations(unittest.TestCase):
     def test_unexpected_streams_fail(self):
         with self.assertRaises(AssertionError):
             self.tap_test.verify_discovered_streams(self.expected | {'unexpected_stream'})
+
+    def test_empty_optional_fixtures_are_reported_as_skips(self):
+        result = unittest.TestResult()
+        streams = {'scores', 'account_custom_fields', 'contacts'}
+        actual = []
+        self.tap_test.setUp = lambda: None
+        self.tap_test.runTest = lambda: actual.append(
+            self.tap_test.record_test_streams(streams, {'contacts': 1}))
+        self.tap_test.run(result)
+        self.assertEqual(actual, [{'contacts'}])
+        self.assertEqual(len(result.skipped), 2)
+        self.assertEqual(result.errors, [])
+
+    def test_populated_optional_fixtures_remain_testable(self):
+        streams = {'scores', 'account_custom_fields'}
+        self.assertEqual(self.tap_test.record_test_streams(
+            streams, {'scores': 1, 'account_custom_fields': 2}), streams)
+
+    def test_other_empty_streams_are_not_removed(self):
+        self.assertEqual(self.tap_test.record_test_streams({'contacts'}, {}), {'contacts'})
